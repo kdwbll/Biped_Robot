@@ -52,6 +52,7 @@ def python_info(path):
  'restore_checkpoint':('从展开文件恢复模型检查点','按 README 的检查点恢复步骤使用。'),
  '恢复模型检查点':('从展开文件恢复本地 SB3 检查点','运行 `python tools/恢复模型检查点.py --help` 查看参数；不启动训练。'),
  '生成文件索引':('按仓库实际文件生成本清单','在仓库根目录运行 `python tools/生成文件索引.py`。'),
+ 'build_foot_r10_variant':('从 SolidWorks R10 足底导出生成两侧网格和 MuJoCo 模型','安装 NumPy 和 trimesh 后，在仓库根目录运行 `python simulation/build_foot_r10_variant.py`。'),
  }
  if name in custom:return custom[name]
  try:
@@ -82,6 +83,18 @@ def python_info(path):
 
 def describe(path,rel):
  name=path.name;ext=path.suffix.lower();parts=rel.parts
+ if 'foot_r10' in parts and ext in ('.sldasm','.sldprt'):
+  if name=='Biped_R10.SLDASM':
+   return 'R10 双足总装配，包含两只 R10 足底','从 SolidWorks 2025 打开此文件，保留同目录引用文件。'
+  if name=='R10_sole.SLDPRT':
+   return '两脚共用的 R10 足底，每个实例有两个 10 mm 圆角','在 SolidWorks 中打开查看草图和圆角，装配由两只脚引用。'
+  return f'R10 总装配引用的 SolidWorks {"子装配" if ext==".sldasm" else "零件"}：{path.stem}','保留在总装配目录，随 Biped_R10.SLDASM 加载。'
+ if 'meshes_foot_r10' in parts and ext=='.stl':
+  if name=='solidworks_sole_mm.stl':
+   return '从 R10 足底实体提取的毫米制三角网格','作为 build_foot_r10_variant.py 的输入，坐标沿用 SolidWorks 零件坐标。'
+  return f'{path.stem[:2]} 的 R10 完整足部网格，含原装配上部','由 R10 XML 同时用于可视化与地面和双脚接触。'
+ if name=='diagnostic_post_shaft_fix_gear_phase_25_r10.xml':
+  return 'Round 8 完整闭链的双足 R10 仿真模型','用 replay_gait_v8.py --foot-model r10 加载，或直接在 MuJoCo Viewer 查看。'
  if '模型检查点' in parts:
   data={'data':('SB3 检查点元数据和算法配置','由恢复后的 SB3 模型读取；不要手工编辑。'),
         'policy.pth':('神经网络策略参数','由 SB3 加载；不能证明该策略可控制实物。'),

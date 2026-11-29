@@ -50,15 +50,17 @@ def load_policy_from_unpacked_dir(ckpt_dir: Path) -> PPO:
 def main():
     parser = argparse.ArgumentParser(description="回放或无头验收第 8 轮双足步态策略（不启动训练）。")
     parser.add_argument("--headless", action="store_true", help="无头模式，运行指定时长并打印严格真净空验收成绩单")
+    parser.add_argument("--foot-model", choices=("r20", "r10"), default="r20", help="选择 R20 或 R10 足底")
     parser.add_argument("--seconds", type=float, default=30.0, help="单局仿真时长（秒，默认 30.0）")
     parser.add_argument("--checkpoint-dir", type=Path, default=DEFAULT_CKPT_DIR, help="已展开的 SB3 检查点目录")
     args = parser.parse_args()
 
-    env = BipedGaitV8Env(episode_seconds=args.seconds)
-    policy = load_policy_from_unpacked_dir(args.checkpoint_dir)
+    checkpoint_dir = args.checkpoint_dir.resolve()
+    env = BipedGaitV8Env(episode_seconds=args.seconds, foot_model=args.foot_model)
+    policy = load_policy_from_unpacked_dir(checkpoint_dir)
     if policy.observation_space.shape != env.observation_space.shape:
         raise SystemExit(f"观测维度不匹配：模型 {policy.observation_space.shape} vs 环境 {env.observation_space.shape}")
-    print(f"已加载展开检查点：{args.checkpoint_dir}")
+    print(f"已加载展开检查点：{checkpoint_dir}")
 
     obs, _ = env.reset(seed=0)
 

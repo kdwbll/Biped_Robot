@@ -19,9 +19,9 @@ SOLE_GEOMS = ("L0_foot_proxy", "L1_foot_proxy")
 class BipedGaitV8Env(gym.Env):
     """3D 五舵机完整闭链双足步态环境（仅限仿真研究，未经实物硬件标定）。"""
 
-    def __init__(self, episode_seconds=8.0):
+    def __init__(self, episode_seconds=8.0, foot_model="r20"):
         super().__init__()
-        self.model, self.data = robot.load(hang=False)
+        self.model, self.data = robot.load(hang=False, foot_model=foot_model)
         self.torso_id = self.model.body(robot.TORSO_BODY).id
         self.foot_ids = [self.model.body(name).id for name in robot.FOOT_BODIES]
         self.sole_geom_ids = [self.model.geom(name).id for name in SOLE_GEOMS]

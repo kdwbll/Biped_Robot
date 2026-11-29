@@ -434,3 +434,19 @@ python .\simulation\gait_rl_v8\replay_gait_v8.py --headless
 python .\simulation\gait_rl_v8\replay_gait_v8.py
 ```
 
+
+
+## R10 足底对照（2026-11-29）
+
+R10 总装配入口为 [Biped_R10.SLDASM](cad/foot_r10/Biped_R10.SLDASM)，用 SolidWorks 2025 打开。同目录包含装配依赖，两只脚共用 [R10_sole.SLDPRT](cad/foot_r10/R10_sole.SLDPRT)。逐个实例读取圆柱面半径，确认每脚两个 R10，合计四个。整组文件复制到另一目录后重新打开，已核对所有未压缩组件从副本目录加载。基线 CAD 入口为 `cad/SimpleBiped2a_new.SLDASM`。
+
+[R10 MuJoCo 模型](simulation/diagnostic_post_shaft_fix_gear_phase_25_r10.xml) 源于 Round 8 R20 模型。构建脚本以 [毫米制 SolidWorks 足底网格](simulation/meshes_foot_r10/solidworks_sole_mm.stl) 替换两侧原始足底实体，保留脚部上方的网格，按原安装坐标和外包尺寸对齐。两侧外观和地面、双脚之间的显式接触对共用更新后的网格。静态平底宽度从约 9 mm 增至约 29 mm。对照沿用 R20 的质量、惯量、摩擦、舵机设置及初始关节状态，以比较接触几何。原关键帧略有侧倾，R10 网格最低点因此比地面低约 0.14 mm，两个模型沿用同一初始姿态。
+
+在仓库根目录运行下列命令切换足底。两种回放读取同一份已保存的 Round 8 策略权重，可添加 `--headless --seconds 30` 查看数值指标。默认模型为 R20。
+
+```powershell
+python simulation/gait_rl_v8/replay_gait_v8.py --foot-model r20
+python simulation/gait_rl_v8/replay_gait_v8.py --foot-model r10
+```
+
+安装 NumPy 和 trimesh 后，运行 `python simulation/build_foot_r10_variant.py` 可按现有足底导出重建变体 XML 和两侧网格。对照结果衡量 R20 上训练的当前控制策略对两种几何的表现，实物表现还受材料、摩擦、间隙及足底质量影响。

@@ -8,9 +8,12 @@ import numpy as np
 
 SIM_DIR = Path(__file__).resolve().parent.parent
 MODEL_XML = "diagnostic_post_shaft_fix_gear_phase_25.xml"
+FOOT_MODELS = {
+    "r20": MODEL_XML,
+    "r10": "diagnostic_post_shaft_fix_gear_phase_25_r10.xml",
+}
 
-# Windows 下 MuJoCo 无法打开含中文的绝对路径，统一切到 simulation/ 后用相对路径加载
-os.chdir(SIM_DIR)
+# Windows 下 MuJoCo 通过 load() 切到 simulation/ 后用相对路径加载。
 if str(SIM_DIR) not in sys.path:
     sys.path.insert(0, str(SIM_DIR))
 
@@ -62,16 +65,17 @@ def foot_true_clearance_m(data, mesh_gids, hull_verts):
     return out
 
 
-def load(hang=False, hang_height=0.10):
+def load(hang=False, hang_height=0.10, foot_model="r20"):
     """加载完整闭链 3D 双足模型并重置到关键帧 0（初始站姿）。"""
     os.chdir(SIM_DIR)
+    model_xml = FOOT_MODELS[foot_model]
     if not hang:
-        model = mujoco.MjModel.from_xml_path(MODEL_XML)
+        model = mujoco.MjModel.from_xml_path(model_xml)
         data = mujoco.MjData(model)
         mujoco.mj_resetDataKeyframe(model, data, 0)
     else:
-        key_qpos = mujoco.MjModel.from_xml_path(MODEL_XML).key_qpos[0].copy()
-        spec = mujoco.MjSpec.from_file(MODEL_XML)
+        key_qpos = mujoco.MjModel.from_xml_path(model_xml).key_qpos[0].copy()
+        spec = mujoco.MjSpec.from_file(model_xml)
         torso = spec.body(TORSO_BODY)
         spec.delete(torso.joints[0])
         torso.pos = [key_qpos[0], key_qpos[1], key_qpos[2] + hang_height]
