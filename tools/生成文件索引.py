@@ -53,6 +53,7 @@ def python_info(path):
  '恢复模型检查点':('从展开文件恢复本地 SB3 检查点','运行 `python tools/恢复模型检查点.py --help` 查看参数；不启动训练。'),
  '生成文件索引':('按仓库实际文件生成本清单','在仓库根目录运行 `python tools/生成文件索引.py`。'),
  'build_foot_r10_variant':('从 SolidWorks R10 足底导出生成两侧网格和 MuJoCo 模型','安装 NumPy 和 trimesh 后，在仓库根目录运行 `python simulation/build_foot_r10_variant.py`。'),
+ 'export_esp32_policy':('将解包版 SB3 PPO 策略导出为 ESP32 C++ 权重头文件并做浮点/IMU 数学对齐校验','在仓库根目录运行 `python simulation/gait_rl_v8/export_esp32_policy.py --checkpoint-dir <检查点目录>`；不启动训练或烧录。'),
  }
  if name in custom:return custom[name]
  try:
@@ -95,6 +96,16 @@ def describe(path,rel):
   return f'{path.stem[:2]} 的 R10 完整足部网格，含原装配上部','由 R10 XML 同时用于可视化与地面和双脚接触。'
  if name=='diagnostic_post_shaft_fix_gear_phase_25_r10.xml':
   return 'Round 8 完整闭链的双足 R10 仿真模型','用 replay_gait_v8.py --foot-model r10 加载，或直接在 MuJoCo Viewer 查看。'
+ if 'rl_gait_inference' in parts:
+  rl_fw={
+   'platformio.ini':('独立 ESP32 强化学习步态推理工程 PlatformIO 配置（esp32dev）','在 VS Code PlatformIO 中单独打开 `firmware/rl_gait_inference/` 构建；不覆盖原遥控固件。'),
+   'robot_calibration.h':('ESP32 RL 固件的 5 路舵机引脚/中位/极性/限幅、BNO08x 安装矩阵与双安全锁配置','实测台架后填入真实参数；未核验前保持 `CALIBRATION_VERIFIED=0` 与 `ALLOW_GROUND_WALK=0`。'),
+   'policy_weights.h':('由 export_esp32_policy.py 自动导出的 19→128→128→5 float32 策略权重与启动自检向量','由 `mlp_policy.h` 包含；请勿手改，重训后重新运行导出脚本覆盖。'),
+   'mlp_policy.h':('零动态分配纯 C++17 MLP 推理与 NaN/自检守卫','由 `src/main.cpp` 包含，执行 50 Hz 确定性策略前向计算。'),
+   'main.cpp':('ESP32 50 Hz RL 步态推理与串口台架调试固件（含 STOP/OFF/IMU/BENCH/HANG/WALK 状态机与硬安全壳）','烧录后打开 115200 串口，按 `README.md` 标定清单依次做单路测试、IMU 核查与悬空闭环测试。'),
+   'README.md':('ESP32 RL 推理固件操作说明与 1 页电控实测标定清单','电控上机前先按本文档逐项填写舵机引脚/极性、180°/270°行程与 BNO08x 轴向表。'),
+  }
+  if name in rl_fw:return rl_fw[name]
  if '模型检查点' in parts:
   data={'data':('SB3 检查点元数据和算法配置','由恢复后的 SB3 模型读取；不要手工编辑。'),
         'policy.pth':('神经网络策略参数','由 SB3 加载；不能证明该策略可控制实物。'),

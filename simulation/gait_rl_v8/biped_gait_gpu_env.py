@@ -34,10 +34,36 @@ def _init_warp_ascii_safe():
     return wp
 
 
-class BipedGaitV8GpuVecEnv(VecEnv):
-    """基于 MuJoCo Warp 的 256 并行 3D 双足步态训练环境（仅限仿真，非实物安全控制）。"""
+def _batch_euler_to_quat(roll_deg, pitch_deg, yaw_deg):
+    r = np.radians(roll_deg) * 0.5
+    p = np.radians(pitch_deg) * 0.5
+    y = np.radians(yaw_deg) * 0.5
+    cr, sr = np.cos(r), np.sin(r)
+    cp, sp = np.cos(p), np.sin(p)
+    cy, sy = np.cos(y), np.sin(y)
+    return np.stack([
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    ], axis=1)
 
-    def __init__(self, n_envs=256, episode_seconds=8.0):
+
+def _batch_quat_mul(q1, q2):
+    w1, x1, y1, z1 = q1[:, 0], q1[:, 1], q1[:, 2], q1[:, 3]
+    w2, x2, y2, z2 = q2[:, 0], q2[:, 1], q2[:, 2], q2[:, 3]
+    return np.stack([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], axis=1)
+
+
+class BipedGaitV8GpuVecEnv(VecEnv):
+    """基于 MuJoCo Warp 的并行 3D 双足步态训练环境（仅限仿真，非实物安全控制）。"""
+
+    def __init__(self, n_envs=256, episode_seconds=8.0, foot_model="r20", domain_rand=False, seed=42):
         self.wp = _init_warp_ascii_safe()
         import mujoco_warp as mjw
         from sector_warp_servo_kernels import servo_step, update_pwm_targets
@@ -49,15 +75,24 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         self._restore_masked_state = restore_masked_state
 
         self.n_envs = int(n_envs)
+        self.foot_model = str(foot_model)
+        self.domain_rand = bool(domain_rand)
+        self.rng = np.random.default_rng(int(seed))
         self.render_mode = None
         self.control_dt = 0.02
         self.max_steps = round(episode_seconds / self.control_dt)
         self.gait_period_s = 1.4
         self.lift_cooldown_steps = 15
-        self.amp_us = np.array([155.0, 155.0, 155.0, 155.0, 25.0], dtype=np.float32)
-        self.slew_us = 5.0
+        self.base_amp_us = np.array([155.0, 155.0, 155.0, 155.0, 25.0], dtype=np.float32)
+        self.amp_us = np.tile(self.base_amp_us, (self.n_envs, 1)).astype(np.float32)
+        self.base_slew_us = 5.0
+        self.slew_us = np.full((self.n_envs, 1), self.base_slew_us, dtype=np.float32)
+        self.pwm_bias_us = np.zeros((self.n_envs, 5), dtype=np.float32)
+        self.action_delay_mask = np.zeros((self.n_envs, 1), dtype=bool)
+        self.delayed_action = np.zeros((self.n_envs, 5), dtype=np.float32)
 
-        self.model, self.cpu_data = robot.load(hang=False)
+        self.model, self.cpu_data = robot.load(hang=False, foot_model=self.foot_model)
+        self.model_metadata = robot.foot_model_metadata(self.model, self.cpu_data, foot_model=self.foot_model)
         self.substeps = round(self.control_dt / self.model.opt.timestep)
         self.torso_id = self.model.body(robot.TORSO_BODY).id
         self.foot_ids = [self.model.body(name).id for name in robot.FOOT_BODIES]
@@ -71,7 +106,10 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         self.initial_target = cpu_servo.initial_positions.astype(np.float32).copy()
         self.initial_x = float(self.cpu_data.xpos[self.torso_id, 0])
         self.initial_z = float(self.cpu_data.xpos[self.torso_id, 2])
+        self.env_initial_z = np.full(self.n_envs, self.initial_z, dtype=np.float32)
         self.initial_sole_x = self.cpu_data.geom_xpos[self.sole_geom_ids, 0].astype(np.float32).copy()
+        self.initial_sole_z = self.cpu_data.geom_xpos[self.sole_geom_ids, 2].astype(np.float32).copy()
+        self.env_initial_sole_z = np.tile(self.initial_sole_z, (self.n_envs, 1)).astype(np.float32)
 
         wp = self.wp
         with wp.ScopedDevice("cuda:0"):
@@ -133,6 +171,12 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         gravity_in_body = -rot[:, 2, :]
         ang_vel = np.einsum("nji,nj->ni", irot, world_omega)
         yaw_rad = np.arctan2(rot[:, 1, 0], rot[:, 0, 0])[:, None]
+        if self.domain_rand:
+            gravity_in_body = gravity_in_body + self.rng.normal(0.0, 0.015, size=gravity_in_body.shape)
+            norms = np.maximum(np.linalg.norm(gravity_in_body, axis=1, keepdims=True), 1e-6)
+            gravity_in_body = gravity_in_body / norms
+            ang_vel = ang_vel + self.rng.normal(0.0, 0.05, size=ang_vel.shape)
+            yaw_rad = yaw_rad + self.rng.normal(0.0, 0.02, size=yaw_rad.shape)
         servo_targets = self.targets_dev.numpy() - self.initial_target[None, :]
         phase_angle = 2.0 * np.pi * self.phases
         phase_obs = np.stack([np.sin(phase_angle), np.cos(phase_angle)], axis=1)
@@ -140,14 +184,16 @@ class BipedGaitV8GpuVecEnv(VecEnv):
             [gravity_in_body, ang_vel, yaw_rad, self.prev_action, servo_targets, phase_obs], axis=1
         ).astype(np.float32)
 
-    def _true_foot_clearance(self, geom_xpos, geom_xmat):
+    def _raw_foot_z_min(self, geom_xpos, geom_xmat):
         out = np.empty((self.n_envs, 2), dtype=np.float32)
         for leg, (gid, verts_T) in enumerate(zip(self.foot_mesh_gids, self.foot_hull_verts_T)):
             pos_z = geom_xpos[:, gid, 2]
             rot_z = geom_xmat[:, gid, 2, :]
-            z_min = pos_z + np.min(rot_z @ verts_T, axis=1)
-            out[:, leg] = np.maximum(0.0, z_min)
+            out[:, leg] = pos_z + np.min(rot_z @ verts_T, axis=1)
         return out
+
+    def _true_foot_clearance(self, geom_xpos, geom_xmat):
+        return np.maximum(0.0, self._raw_foot_z_min(geom_xpos, geom_xmat))
 
     def _foot_forces(self):
         forces = np.zeros((self.n_envs, 2), dtype=np.float32)
@@ -199,14 +245,56 @@ class BipedGaitV8GpuVecEnv(VecEnv):
             )
             self.mjw.forward(self.gm, self.gd)
             wp.synchronize()
+
+        if self.domain_rand:
+            idxs = np.flatnonzero(mask)
+            k = len(idxs)
+            qpos_all = self.gd.qpos.numpy()
+            roll_d = self.rng.uniform(-2.0, 2.0, size=k)
+            pitch_d = self.rng.uniform(-2.0, 2.0, size=k)
+            yaw_d = self.rng.uniform(-5.0, 5.0, size=k)
+            dq = _batch_euler_to_quat(roll_d, pitch_d, yaw_d)
+            base_q = np.tile(self.initial_q[3:7], (k, 1)).astype(np.float64)
+            qpos_all[idxs, 3:7] = _batch_quat_mul(dq, base_q).astype(np.float32)
+            with wp.ScopedDevice("cuda:0"):
+                wp.copy(self.gd.qpos, wp.array(qpos_all, dtype=wp.float32, device="cuda:0"))
+                self.mjw.forward(self.gm, self.gd)
+                wp.synchronize()
+            raw_z = self._raw_foot_z_min(self.gd.geom_xpos.numpy(), self.gd.geom_xmat.numpy())
+            min_z = np.min(raw_z[idxs], axis=1)
+            need_lift = min_z < 0.0
+            if np.any(need_lift):
+                qpos_all = self.gd.qpos.numpy()
+                qpos_all[idxs[need_lift], 2] -= min_z[need_lift].astype(np.float32)
+                with wp.ScopedDevice("cuda:0"):
+                    wp.copy(self.gd.qpos, wp.array(qpos_all, dtype=wp.float32, device="cuda:0"))
+                    self.mjw.forward(self.gm, self.gd)
+                    wp.synchronize()
+
+            self.env_initial_z[idxs] = self.gd.xpos.numpy()[idxs, self.torso_id, 2]
+            self.env_initial_sole_z[idxs] = self.gd.geom_xpos.numpy()[idxs][:, self.sole_geom_ids, 2]
+            self.amp_us[idxs] = (self.base_amp_us[None, :] * self.rng.uniform(0.92, 1.08, size=(k, 5))).astype(np.float32)
+            self.slew_us[idxs, 0] = self.rng.uniform(4.2, 5.8, size=k).astype(np.float32)
+            self.pwm_bias_us[idxs, :4] = self.rng.uniform(-8.0, 8.0, size=(k, 4)).astype(np.float32)
+            self.pwm_bias_us[idxs, 4] = self.rng.uniform(-3.0, 3.0, size=k).astype(np.float32)
+            self.action_delay_mask[idxs, 0] = self.rng.integers(0, 2, size=k).astype(bool)
+        else:
+            self.env_initial_z[mask] = self.initial_z
+            self.env_initial_sole_z[mask] = self.initial_sole_z[None, :]
+            self.amp_us[mask] = self.base_amp_us[None, :]
+            self.slew_us[mask] = self.base_slew_us
+            self.pwm_bias_us[mask] = 0.0
+            self.action_delay_mask[mask] = False
+
         self.pwm_us[mask] = robot.CENTER_US
         self.prev_action[mask] = 0.0
+        self.delayed_action[mask] = 0.0
         self.step_counts[mask] = 0
         self.phases[mask] = 0.0
         self.consec_lift[mask] = 0
         self.in_valid_lift[mask] = False
         self.last_lift_step[mask] = -100
-        self.last_event_sole_x[mask] = self.initial_sole_x[None, :]
+        self.last_event_sole_x[mask] = self.gd.geom_xpos.numpy()[mask][:, self.sole_geom_ids, 0]
         self.last_lifted_leg[mask] = -1
 
     def reset(self):
@@ -225,7 +313,9 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         y_before = pos_before[:, self.torso_id, 1].copy()
         soles_before = self.gd.geom_xpos.numpy()[:, self.sole_geom_ids].copy()
 
-        desired_pwm = robot.CENTER_US + self.amp_us[None, :] * action
+        exec_action = np.where(self.action_delay_mask, self.delayed_action, action)
+        self.delayed_action = action.copy()
+        desired_pwm = robot.CENTER_US + self.pwm_bias_us + self.amp_us * exec_action
         self.pwm_us = self.pwm_us + np.clip(desired_pwm - self.pwm_us, -self.slew_us, self.slew_us)
 
         wp = self.wp
@@ -262,7 +352,7 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         yaw_deg = np.degrees(np.arctan2(torso_rot[:, 1, 0], torso_rot[:, 0, 0]))
         yaw_rate = np.abs(obs[:, 5])
         roll_pitch_speed = np.hypot(obs[:, 3], obs[:, 4])
-        height_drop = np.maximum(0.0, self.initial_z - torso_pos[:, 2])
+        height_drop = np.maximum(0.0, self.env_initial_z - torso_pos[:, 2])
 
         true_clearance = self._true_foot_clearance(all_geom_xpos, all_geom_xmat)
         sole_vel_x = (soles_after[:, :, 0] - soles_before[:, :, 0]) / self.control_dt
@@ -287,15 +377,21 @@ class BipedGaitV8GpuVecEnv(VecEnv):
 
         gait_term = np.zeros(self.n_envs, dtype=np.float32)
         step_bonus = np.zeros(self.n_envs, dtype=np.float32)
+        sole_z_rise = np.maximum(0.0, soles_after[:, :, 2] - self.env_initial_sole_z)
         for leg in (0, 1):
             other = 1 - leg
             sup = np.clip(foot_force[:, other] / 10.0, 0.0, 1.0)
             unl = np.clip(1.0 - foot_force[:, leg] / 3.0, 0.0, 1.0)
-            lift_h = np.clip((true_clearance[:, leg] - 0.0005) / 0.0055, 0.0, 1.0)
+            lift_h = np.clip(true_clearance[:, leg] / 0.005, 0.0, 1.0)
             fwd_swing = np.clip(sole_vel_x[:, leg] / 0.06, 0.0, 1.0)
             is_next_alt = (self.last_lifted_leg == -1) | (self.last_lifted_leg != leg)
-            alt_mult = np.where(is_next_alt, 1.0, 0.25)
-            gait_term += (sup * unl * lift_h * (4.0 + 1.5 * fwd_swing) * alt_mult * straight_w).astype(np.float32)
+            alt_mult = np.where(is_next_alt, 1.0, 0.0)
+            bridge = np.where(
+                (self.last_lifted_leg != -1) & is_next_alt,
+                0.35 * np.clip(sole_z_rise[:, leg] / 0.006, 0.0, 1.0),
+                0.0,
+            )
+            gait_term += (sup * unl * (bridge + lift_h * (4.0 + 1.5 * fwd_swing)) * alt_mult * straight_w).astype(np.float32)
 
             valid_frame = (
                 (true_clearance[:, leg] >= 0.002)
@@ -318,7 +414,7 @@ class BipedGaitV8GpuVecEnv(VecEnv):
                 sole_dx = soles_after[:, leg, 0] - self.last_event_sole_x[:, leg]
                 self.last_event_sole_x[trigger, leg] = soles_after[trigger, leg, 0]
                 alt_bonus = 1.20 + np.where(sole_dx >= 0.010, 0.60, 0.0)
-                bonus_val = np.where(is_next_alt, alt_bonus, 0.15)
+                bonus_val = np.where(is_next_alt, alt_bonus, 0.0)
                 step_bonus += np.where(trigger, bonus_val, 0.0).astype(np.float32)
                 self.last_lifted_leg[trigger] = leg
 
@@ -337,20 +433,39 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         rewards = (self.control_dt * step_rate + step_bonus).astype(np.float32)
 
         nonfinite = ~np.isfinite(torso_pos).all(axis=1)
-        terminated = nonfinite | (tilt_deg > 28.0) | (height_drop > 0.05) | (np.abs(yaw_deg) > 35.0)
+        tilt_bad = tilt_deg > 28.0
+        drop_bad = height_drop > 0.05
+        yaw_bad = np.abs(yaw_deg) > 35.0
+        terminated = nonfinite | tilt_bad | drop_bad | yaw_bad
         rewards[terminated] -= 2.0
         truncated = (self.step_counts >= self.max_steps) & ~terminated
         dones = terminated | truncated
 
-        infos = [
-            {
-                "forward_vel_mps": float(forward_vel[i]),
-                "net_forward_mm": float(net_forward_mm[i]),
-                "tilt_deg": float(tilt_deg[i]),
-                "TimeLimit.truncated": bool(truncated[i]),
-            }
-            for i in range(self.n_envs)
-        ]
+        infos = []
+        for i in range(self.n_envs):
+            reason = ""
+            if nonfinite[i]:
+                reason = "nonfinite"
+            elif tilt_bad[i]:
+                reason = "tilt"
+            elif drop_bad[i]:
+                reason = "height_drop"
+            elif yaw_bad[i]:
+                reason = "yaw"
+            elif truncated[i]:
+                reason = "time_limit"
+            infos.append(
+                {
+                    "forward_vel_mps": float(forward_vel[i]),
+                    "net_forward_mm": float(net_forward_mm[i]),
+                    "tilt_deg": float(tilt_deg[i]),
+                    "yaw_deg": float(yaw_deg[i]),
+                    "foot_lift_mm": [round(float(true_clearance[i, 0] * 1000.0), 3), round(float(true_clearance[i, 1] * 1000.0), 3)],
+                    "foot_force_n": [round(float(foot_force[i, 0]), 2), round(float(foot_force[i, 1]), 2)],
+                    "termination_reason": reason,
+                    "TimeLimit.truncated": bool(truncated[i]),
+                }
+            )
 
         if np.any(dones):
             for i in np.flatnonzero(dones):

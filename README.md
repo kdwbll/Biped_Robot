@@ -450,3 +450,28 @@ python simulation/gait_rl_v8/replay_gait_v8.py --foot-model r10
 ```
 
 安装 NumPy 和 trimesh 后，运行 `python simulation/build_foot_r10_variant.py` 可按现有足底导出重建变体 XML 和两侧网格。对照结果衡量 R20 上训练的当前控制策略对两种几何的表现，实物表现还受材料、摩擦、间隙及足底质量影响。
+
+
+## R10 足底步态 RL 适配与独立 ESP32 推理框架（2026-11-30）
+
+在 R10 宽平底模型（[`diagnostic_post_shaft_fix_gear_phase_25_r10.xml`](simulation/diagnostic_post_shaft_fix_gear_phase_25_r10.xml)）上接通 GPU 并行续训（`--foot-model r10`）与严格交替门控，已将解包后的 R10 最佳检查点保存至 [`simulation/模型检查点/biped_walk_r10_strict_alt_20261130/`](simulation/模型检查点/biped_walk_r10_strict_alt_20261130/)，同时新增**与原遥控固件完全独立**的 ESP32 推理与台架标定工程 [`firmware/rl_gait_inference/`](firmware/rl_gait_inference/README.md)：
+
+- **R10 仿真无头验收（`biped_walk_r10_strict_alt_20261130`，严格真鞋底网格净空口径）**：
+  - 8 秒：`+416.0 mm`（均速 `52.0 mm/s`），偏航 `-0.83°`，有效抬脚 `[5, 5]`（9 次交替换边、10/10 落脚），峰值净空 `[19.08, 12.83] mm`，滑动占比 `19.1%`。
+  - 40 秒连续耐久：存活 `40.00 s`（0 摔倒），净前进 **`+2173.1 mm`**（均速 `54.3 mm/s`），偏航 `+8.33°`，有效抬脚 **`[28, 26]`（51 次交替换边）**，4 个 10 秒窗口均保持 `[7,6]~[7,7]` 无衰减，峰值净空 `[20.38, 20.01] mm`，滑动占比压至 **`19.8%`**。
+- **独立 ESP32 推理工程与电控标定清单（[`firmware/rl_gait_inference/`](firmware/rl_gait_inference/README.md)）**：
+  - 不修改原有 `firmware/src/main.cpp`，直接用 VS Code PlatformIO 打开 `firmware/rl_gait_inference/` 即可编译烧录。
+  - 由 [`simulation/gait_rl_v8/export_esp32_policy.py`](simulation/gait_rl_v8/export_esp32_policy.py) 导出 `19 → 128 → 128 → 5` Tanh MLP（`19,717` float32 / `77.0 KiB` Flash，0 字节动态堆内存）；128 组随机观测与 `SB3 PPO.predict` 误差 `4.77e-7`，400 步闭环观测重建误差 `3.87e-7`。
+  - 内置双编译期安全锁（默认 `CALIBRATION_VERIFIED = 0`、`ALLOW_GROUND_WALK = 0`）、串口台架命令（`s` 急停回中位、`x` 卸力、`imu` 轴向核查、`bench <ch> <delta>` 单路微调、`hang` 悬空 RL、`walk` 拴绳下地）及独立安全壳（倾角 `> 26°`、IMU 超时 `> 100 ms`、NaN 守卫、斜率限速与硬限幅）。
+- **重要局限与安全边界**：
+  - 当前导出权重来自理想 MuJoCo 仿真，工作倾角峰值约 `26°`（离 `28°` 终止线裕度较窄），且尚未核实实物舵机 180°/270° 行程、引脚映射、齿隙与供电跌落。**严禁跳过 [`firmware/rl_gait_inference/README.md`](firmware/rl_gait_inference/README.md) 中的悬空标定表直接下地行走**；电控队友填完标定表回传实测参数后，仿真端将补一轮针对实物参数的微调并重新导出 `policy_weights.h`。
+
+常用命令（仓库根目录执行，均不启动训练或烧录）：
+
+```powershell
+# 无头复现 R10 最佳策略 40 秒验收
+python simulation/gait_rl_v8/replay_gait_v8.py --foot-model r10 --checkpoint-dir simulation/模型检查点/biped_walk_r10_strict_alt_20261130 --headless --seconds 40
+
+# 从仓库内解包检查点重新导出 ESP32 权重头文件并校验精度
+python simulation/gait_rl_v8/export_esp32_policy.py --checkpoint-dir simulation/模型检查点/biped_walk_r10_strict_alt_20261130
+```

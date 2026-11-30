@@ -1,6 +1,8 @@
 """仓库内自包含的模型加载与脚底真碰撞网格净空工具（不依赖外部目录或绝对路径）。"""
+import hashlib
 import os
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from pathlib import Path
 
@@ -54,15 +56,70 @@ def foot_mesh_hull_verts(model):
     return gids, hull_verts
 
 
-def foot_true_clearance_m(data, mesh_gids, hull_verts):
-    """计算左右脚实际碰撞网格最低顶点当前离地高度（米，>= 0）。"""
+def foot_raw_z_min_m(data, mesh_gids, hull_verts):
+    """计算左右脚实际碰撞网格最低顶点当前有符号高度（米，负值表示穿地）。"""
     out = np.empty(2, dtype=np.float64)
     for leg, (gid, verts) in enumerate(zip(mesh_gids, hull_verts)):
         pos_z = float(data.geom_xpos[gid, 2])
         rot_z = data.geom_xmat[gid].reshape(3, 3)[2, :]
-        z_min = pos_z + float(np.min(verts @ rot_z))
-        out[leg] = max(0.0, z_min)
+        out[leg] = pos_z + float(np.min(verts @ rot_z))
     return out
+
+
+def foot_true_clearance_m(data, mesh_gids, hull_verts):
+    """计算左右脚实际碰撞网格最低顶点当前离地高度（米，>= 0）。"""
+    return np.maximum(0.0, foot_raw_z_min_m(data, mesh_gids, hull_verts))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def foot_model_metadata(model, data, foot_model="r20"):
+    """从实际编译后的 MuJoCo 模型中核对 XML、鞋底碰撞网格与初始未裁剪最低点。"""
+    xml_name = FOOT_MODELS[foot_model]
+    xml_path = SIM_DIR / xml_name
+    mesh_files = {}
+    try:
+        root = ET.parse(xml_path).getroot()
+        for m in root.findall(".//asset/mesh"):
+            name = m.get("name")
+            file_attr = m.get("file")
+            if name and file_attr:
+                mesh_files[name] = file_attr
+    except Exception:
+        pass
+
+    gids, hull_verts = foot_mesh_hull_verts(model)
+    raw_z_mm = foot_raw_z_min_m(data, gids, hull_verts) * 1000.0
+    feet_info = {}
+    for leg, (gname, gid, hv) in enumerate(zip(FOOT_MESH_GEOMS, gids, hull_verts)):
+        mid = int(model.geom_dataid[gid])
+        mname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, mid) or f"mesh_{mid}"
+        rel_file = mesh_files.get(mname, "")
+        abs_file = (SIM_DIR / rel_file) if rel_file else None
+        feet_info[gname] = {
+            "geom_id": int(gid),
+            "mesh_id": mid,
+            "mesh_name": mname,
+            "mesh_file": rel_file,
+            "mesh_sha256": _sha256_file(abs_file) if (abs_file and abs_file.is_file()) else "",
+            "all_verts": int(model.mesh_vertnum[mid]),
+            "hull_verts": int(len(hv)),
+            "initial_unclipped_z_min_mm": round(float(raw_z_mm[leg]), 4),
+        }
+
+    return {
+        "foot_model": foot_model,
+        "xml_name": xml_name,
+        "xml_path": str(xml_path),
+        "xml_sha256": _sha256_file(xml_path) if xml_path.is_file() else "",
+        "feet": feet_info,
+    }
 
 
 def load(hang=False, hang_height=0.10, foot_model="r20"):

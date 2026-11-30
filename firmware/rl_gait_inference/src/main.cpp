@@ -1,0 +1,592 @@
+// Standalone ESP32 50 Hz RL Gait Inference & Safe Bench-Test Firmware
+//
+// Safety architecture:
+//   - Boots in STOP (neutral hold) with servos slewed smoothly to calibrated center_us.
+//   - Independent hard safety shell enforces:
+//       * Boot-time MLP float32 numerical self-test
+//       * Hardware calibration interlocks (CALIBRATION_VERIFIED & ALLOW_GROUND_WALK)
+//       * BNO08x IMU timeout (> 100 ms -> immediate STOP)
+//       * Torso tilt cutoff (> 26 deg in WALK_RL -> immediate STOP)
+//       * NaN / Inf guard on IMU inputs and MLP outputs
+//       * Per-channel slew limiter & hard mechanical PWM clamps
+//   - Serial Monitor (115200 baud) commands:
+//       s / stop            : Safe neutral hold (immediately aborts motion)
+//       x / off             : Detach all servos (limp / emergency release)
+//       imu                 : Print 5 Hz body-frame gravity, gyro, yaw, tilt for axis check
+//       zero                : Zero current yaw heading
+//       bench <ch> <delta>  : Single-channel offset test (ch=0..4, delta in us)
+//       hang                : Suspended 50 Hz RL closed-loop test (requires CALIBRATION_VERIFIED=1)
+//       walk                : Tethered ground RL test (requires CALIBRATION_VERIFIED=1 & ALLOW_GROUND_WALK=1)
+//       help                : Show command list & interlock state
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <ESP32Servo.h>
+#include <SparkFun_BNO08x_Arduino_Library.h>
+#include <cmath>
+#include <cstring>
+#include <strings.h>
+
+#include "robot_calibration.h"
+#include "mlp_policy.h"
+
+using namespace biped_rl;
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kRadToDeg = 180.0f / kPi;
+
+enum class RunMode : uint8_t {
+  STOP = 0,
+  OFF = 1,
+  IMU_TEST = 2,
+  BENCH = 3,
+  HANG_RL = 4,
+  WALK_RL = 5,
+};
+
+struct ImuState {
+  bool ok = false;
+  bool quat_valid = false;
+  bool gyro_valid = false;
+  uint32_t last_quat_ms = 0;
+  uint32_t last_gyro_ms = 0;
+
+  // Raw sensor-frame readings
+  float qw = 1.0f, qx = 0.0f, qy = 0.0f, qz = 0.0f;
+  float gyro_imu[3] = {0.0f, 0.0f, 0.0f};
+
+  // Transformed body-frame quantities matching MuJoCo biped_gait_env.py
+  float g_body[3] = {0.0f, 0.0f, -1.0f};
+  float gyro_body[3] = {0.0f, 0.0f, 0.0f};
+  float yaw_abs_rad = 0.0f;
+  float yaw_zero_rad = 0.0f;
+  float yaw_rel_rad = 0.0f;
+  float tilt_deg = 0.0f;
+};
+
+struct RlState {
+  uint32_t step_count = 0;
+  float phase = 0.0f;
+  float prev_action[kActDim] = {0.0f};
+  // Logical RL pulse widths centered at 1500 us (matching MuJoCo self.pwm_us)
+  float sim_pwm_us[kActDim] = {1500.0f, 1500.0f, 1500.0f, 1500.0f, 1500.0f};
+  // Internal rate-limited servo target offset (rad), matching theoretical_servo.py obs[12..16]
+  float servo_target_rad[kActDim] = {0.0f};
+  // Last actual physical PWM written to each servo (us)
+  float hw_pwm_us[kActDim] = {1500.0f, 1500.0f, 1500.0f, 1500.0f, 1500.0f};
+  uint32_t last_infer_us = 0;
+};
+
+BNO08x g_imu_dev;
+Servo g_servos[kActDim];
+bool g_servos_attached = false;
+bool g_selftest_ok = false;
+
+RunMode g_mode = RunMode::STOP;
+ImuState g_imu;
+RlState g_rl;
+
+// Single-channel bench target
+int g_bench_ch = -1;
+float g_bench_delta_us = 0.0f;
+
+// Loop timers & serial buffer
+uint32_t g_last_ctrl_ms = 0;
+uint32_t g_last_log_ms = 0;
+char g_cmd_buf[96];
+size_t g_cmd_len = 0;
+
+float wrap_pi(float a) {
+  while (a > kPi) a -= 2.0f * kPi;
+  while (a < -kPi) a += 2.0f * kPi;
+  return a;
+}
+
+const char* mode_name(RunMode m) {
+  switch (m) {
+    case RunMode::STOP: return "STOP";
+    case RunMode::OFF: return "OFF";
+    case RunMode::IMU_TEST: return "IMU";
+    case RunMode::BENCH: return "BENCH";
+    case RunMode::HANG_RL: return "HANG_RL";
+    case RunMode::WALK_RL: return "WALK_RL";
+    default: return "UNKNOWN";
+  }
+}
+
+void attach_servos_if_needed() {
+  if (g_servos_attached) return;
+  for (int i = 0; i < kActDim; ++i) {
+    g_servos[i].setPeriodHertz(50);
+    g_servos[i].attach(kServoCal[i].gpio_pin, 500, 2500);
+    float neutral = clamp_f32(kServoCal[i].center_us, kServoCal[i].min_us, kServoCal[i].max_us);
+    g_rl.hw_pwm_us[i] = neutral;
+    g_servos[i].writeMicroseconds(static_cast<int>(lroundf(neutral)));
+  }
+  g_servos_attached = true;
+}
+
+void detach_servos() {
+  if (!g_servos_attached) return;
+  for (int i = 0; i < kActDim; ++i) {
+    g_servos[i].detach();
+  }
+  g_servos_attached = false;
+}
+
+void reset_rl_internal_state() {
+  g_rl.step_count = 0;
+  g_rl.phase = 0.0f;
+  for (int i = 0; i < kActDim; ++i) {
+    g_rl.prev_action[i] = 0.0f;
+    g_rl.sim_pwm_us[i] = kSimCenterUs;
+    g_rl.servo_target_rad[i] = 0.0f;
+  }
+}
+
+// Convert logical RL pulse width (centered at 1500 us) to physical servo pulse width (us)
+float sim_to_hw_pwm(int ch, float sim_us) {
+  const ServoChannelCal& c = kServoCal[ch];
+  float raw = c.center_us + c.dir_sign * (sim_us - kSimCenterUs);
+  return clamp_f32(raw, c.min_us, c.max_us);
+}
+
+// Smoothly slew physical servos toward desired physical pulse widths
+void write_hw_pwm_slewed(const float desired_hw_us[kActDim], float max_step_us) {
+  attach_servos_if_needed();
+  for (int i = 0; i < kActDim; ++i) {
+    const ServoChannelCal& c = kServoCal[i];
+    float target = clamp_f32(desired_hw_us[i], c.min_us, c.max_us);
+    float delta = clamp_f32(target - g_rl.hw_pwm_us[i], -max_step_us, max_step_us);
+    g_rl.hw_pwm_us[i] = clamp_f32(g_rl.hw_pwm_us[i] + delta, c.min_us, c.max_us);
+    g_servos[i].writeMicroseconds(static_cast<int>(lroundf(g_rl.hw_pwm_us[i])));
+  }
+}
+
+void enter_stop(const char* reason) {
+  g_mode = RunMode::STOP;
+  g_bench_ch = -1;
+  g_bench_delta_us = 0.0f;
+  reset_rl_internal_state();
+  Serial.printf("[MODE] -> STOP (%s)\n", reason);
+}
+
+void enter_off(const char* reason) {
+  g_mode = RunMode::OFF;
+  g_bench_ch = -1;
+  g_bench_delta_us = 0.0f;
+  reset_rl_internal_state();
+  detach_servos();
+  Serial.printf("[MODE] -> OFF / SERVOS DETACHED (%s)\n", reason);
+}
+
+bool enable_imu_reports() {
+  bool ok_rot = false;
+#if USE_GAME_ROTATION_VECTOR
+  ok_rot = g_imu_dev.enableGameRotationVector(10);  // 100 Hz (no magnetometer drift)
+#else
+  ok_rot = g_imu_dev.enableRotationVector(10);      // 100 Hz (9-DOF with magnetometer)
+#endif
+  bool ok_gyro = g_imu_dev.enableGyro(10);          // 100 Hz calibrated gyro (rad/s)
+  return ok_rot && ok_gyro;
+}
+
+void update_imu_body_frame() {
+  // Normalize quaternion (w, x, y, z)
+  float norm = sqrtf(g_imu.qw * g_imu.qw + g_imu.qx * g_imu.qx +
+                     g_imu.qy * g_imu.qy + g_imu.qz * g_imu.qz);
+  if (norm < 1.0e-6f || !std::isfinite(norm)) return;
+  float w = g_imu.qw / norm;
+  float x = g_imu.qx / norm;
+  float y = g_imu.qy / norm;
+  float z = g_imu.qz / norm;
+
+  // R_wi: IMU frame -> World frame (matching MuJoCo mju_quat2Mat)
+  float r_wi[3][3] = {
+      {1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - w * z),        2.0f * (x * z + w * y)},
+      {2.0f * (x * y + w * z),        1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - w * x)},
+      {2.0f * (x * z - w * y),        2.0f * (y * z + w * x),        1.0f - 2.0f * (x * x + y * y)},
+  };
+
+  // R_wb = R_wi * M^T, where M = kImuToBody maps v_body = M * v_imu
+  float r_wb[3][3];
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      r_wb[r][c] = r_wi[r][0] * kImuToBody[c][0] +
+                   r_wi[r][1] * kImuToBody[c][1] +
+                   r_wi[r][2] * kImuToBody[c][2];
+    }
+  }
+
+  // Gravity in body frame: R_wb^T * [0, 0, -1]^T = -R_wb[2, :]
+  g_imu.g_body[0] = -r_wb[2][0];
+  g_imu.g_body[1] = -r_wb[2][1];
+  g_imu.g_body[2] = -r_wb[2][2];
+
+  // Yaw heading (rad) & tilt angle (deg)
+  g_imu.yaw_abs_rad = atan2f(r_wb[1][0], r_wb[0][0]);
+  g_imu.yaw_rel_rad = wrap_pi(g_imu.yaw_abs_rad - g_imu.yaw_zero_rad);
+  g_imu.tilt_deg = acosf(clamp_f32(-g_imu.g_body[2], -1.0f, 1.0f)) * kRadToDeg;
+
+  // Body angular velocity: omega_body = M * omega_imu
+  for (int r = 0; r < 3; ++r) {
+    g_imu.gyro_body[r] = kImuToBody[r][0] * g_imu.gyro_imu[0] +
+                         kImuToBody[r][1] * g_imu.gyro_imu[1] +
+                         kImuToBody[r][2] * g_imu.gyro_imu[2];
+  }
+}
+
+void poll_imu(uint32_t now_ms) {
+  if (!g_imu.ok) return;
+
+  if (g_imu_dev.wasReset()) {
+    Serial.println("[IMU] BNO08x reset detected, re-enabling reports...");
+    enable_imu_reports();
+  }
+
+  // Drain queued sensor events (cap iterations to avoid starving control loop)
+  for (int iter = 0; iter < 16 && g_imu_dev.getSensorEvent(); ++iter) {
+    uint8_t id = g_imu_dev.getSensorEventID();
+#if USE_GAME_ROTATION_VECTOR
+    if (id == SENSOR_REPORTID_GAME_ROTATION_VECTOR) {
+      g_imu.qx = g_imu_dev.getGameQuatI();
+      g_imu.qy = g_imu_dev.getGameQuatJ();
+      g_imu.qz = g_imu_dev.getGameQuatK();
+      g_imu.qw = g_imu_dev.getGameQuatReal();
+      g_imu.quat_valid = true;
+      g_imu.last_quat_ms = now_ms;
+    }
+#else
+    if (id == SENSOR_REPORTID_ROTATION_VECTOR) {
+      g_imu.qx = g_imu_dev.getQuatI();
+      g_imu.qy = g_imu_dev.getQuatJ();
+      g_imu.qz = g_imu_dev.getQuatK();
+      g_imu.qw = g_imu_dev.getQuatReal();
+      g_imu.quat_valid = true;
+      g_imu.last_quat_ms = now_ms;
+    }
+#endif
+    else if (id == SENSOR_REPORTID_GYROSCOPE_CALIBRATED) {
+      g_imu.gyro_imu[0] = g_imu_dev.getGyroX();
+      g_imu.gyro_imu[1] = g_imu_dev.getGyroY();
+      g_imu.gyro_imu[2] = g_imu_dev.getGyroZ();
+      g_imu.gyro_valid = true;
+      g_imu.last_gyro_ms = now_ms;
+    }
+  }
+
+  if (g_imu.quat_valid) {
+    update_imu_body_frame();
+  }
+}
+
+bool imu_is_fresh(uint32_t now_ms) {
+  if (!g_imu.ok || !g_imu.quat_valid || !g_imu.gyro_valid) return false;
+  if ((now_ms - g_imu.last_quat_ms) > kImuTimeoutMs) return false;
+  if ((now_ms - g_imu.last_gyro_ms) > kImuTimeoutMs) return false;
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(g_imu.g_body[i]) || !std::isfinite(g_imu.gyro_body[i])) return false;
+  }
+  return std::isfinite(g_imu.yaw_rel_rad) && std::isfinite(g_imu.tilt_deg);
+}
+
+void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
+  if (!g_selftest_ok) {
+    enter_stop("policy self-test failed");
+    return;
+  }
+  if (!imu_is_fresh(now_ms)) {
+    enter_stop("IMU timeout or invalid data");
+    return;
+  }
+  if (enforce_tilt_cutoff && g_imu.tilt_deg > kMaxSafeTiltDeg) {
+    Serial.printf("[SAFETY] Tilt %.1f deg > %.1f deg cutoff!\n", g_imu.tilt_deg, kMaxSafeTiltDeg);
+    enter_stop("excessive torso tilt");
+    return;
+  }
+
+  // 1. Assemble 19-dim observation (exact match to biped_gait_env.py::_get_obs)
+  float obs[kObsDim];
+  obs[0] = g_imu.g_body[0];
+  obs[1] = g_imu.g_body[1];
+  obs[2] = g_imu.g_body[2];
+  obs[3] = g_imu.gyro_body[0];
+  obs[4] = g_imu.gyro_body[1];
+  obs[5] = g_imu.gyro_body[2];
+  obs[6] = g_imu.yaw_rel_rad;
+  for (int i = 0; i < kActDim; ++i) {
+    obs[7 + i] = g_rl.prev_action[i];
+    obs[12 + i] = g_rl.servo_target_rad[i];
+  }
+  float phase_angle = 2.0f * kPi * g_rl.phase;
+  obs[17] = sinf(phase_angle);
+  obs[18] = cosf(phase_angle);
+
+  // 2. Run deterministic MLP forward pass
+  float action[kActDim] = {0.0f};
+  uint32_t t0 = micros();
+  bool ok = eval_policy(obs, action);
+  g_rl.last_infer_us = micros() - t0;
+  if (!ok) {
+    enter_stop("non-finite MLP input/output");
+    return;
+  }
+
+  // 3. Apply action -> logical PWM (slew limited) -> physical PWM (clamped)
+  attach_servos_if_needed();
+  const float speed_lim_rad = kServoNoLoadSpeedRadS * kControlDtSec;
+  for (int i = 0; i < kActDim; ++i) {
+    float desired_sim_us = kSimCenterUs + kServoCal[i].rl_amp_us * action[i];
+    float delta = clamp_f32(desired_sim_us - g_rl.sim_pwm_us[i],
+                            -kServoCal[i].rl_slew_us, kServoCal[i].rl_slew_us);
+    g_rl.sim_pwm_us[i] = clamp_f32(g_rl.sim_pwm_us[i] + delta, 500.0f, 2500.0f);
+
+    // Update internal servo target estimator (exact match to theoretical_servo.py::step)
+    float commanded_rad = ((g_rl.sim_pwm_us[i] - kSimCenterUs) / kSimSpanUs) * kServoTravelRad;
+    float rad_delta = clamp_f32(commanded_rad - g_rl.servo_target_rad[i],
+                                -speed_lim_rad, speed_lim_rad);
+    g_rl.servo_target_rad[i] += rad_delta;
+
+    // Map to calibrated physical pulse width and write to servo
+    float hw_us = sim_to_hw_pwm(i, g_rl.sim_pwm_us[i]);
+    g_rl.hw_pwm_us[i] = hw_us;
+    g_servos[i].writeMicroseconds(static_cast<int>(lroundf(hw_us)));
+    g_rl.prev_action[i] = action[i];
+  }
+
+  // 4. Advance gait phase clock
+  g_rl.step_count += 1;
+  g_rl.phase = fmodf((static_cast<float>(g_rl.step_count) * kControlDtSec) / kGaitPeriodSec, 1.0f);
+}
+
+void print_help() {
+  Serial.println("\n================ ESP32 RL GAIT INFERENCE ================");
+  Serial.printf("Model   : %s\n", kPolicyModelLabel);
+  Serial.printf("SHA256  : %.16s...\n", kPolicySha256);
+  Serial.printf("SelfTest: %s | IMU: %s\n", g_selftest_ok ? "PASS" : "FAIL", g_imu.ok ? "ONLINE" : "MISSING");
+  Serial.printf("Locks   : CALIBRATION_VERIFIED=%d | ALLOW_GROUND_WALK=%d\n",
+                CALIBRATION_VERIFIED, ALLOW_GROUND_WALK);
+  Serial.println("Commands (115200 baud, newline terminated):");
+  Serial.println("  s / stop            -> Hold calibrated neutral pose (ABORT)");
+  Serial.println("  x / off             -> Detach all servos (limp release)");
+  Serial.println("  imu                 -> Stream 5 Hz IMU body-frame check");
+  Serial.println("  zero                -> Zero yaw heading");
+  Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
+  Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
+  Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
+  Serial.println("  help                -> Print this menu");
+  Serial.println("Channel mapping (RL order):");
+  for (int i = 0; i < kActDim; ++i) {
+    Serial.printf("  ch %d: %-8s GPIO=%2d center=%.0f dir=%+.0f clamp=[%.0f, %.0f] amp=%.0f\n",
+                  i, kServoCal[i].name, kServoCal[i].gpio_pin, kServoCal[i].center_us,
+                  kServoCal[i].dir_sign, kServoCal[i].min_us, kServoCal[i].max_us,
+                  kServoCal[i].rl_amp_us);
+  }
+  Serial.println("=========================================================\n");
+}
+
+void handle_command(const char* raw_line) {
+  // Trim leading spaces
+  while (*raw_line == ' ' || *raw_line == '\t') ++raw_line;
+  if (*raw_line == '\0') return;
+
+  if (strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0) {
+    enter_stop("user command");
+  } else if (strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0) {
+    enter_off("user command");
+  } else if (strcasecmp(raw_line, "help") == 0 || strcmp(raw_line, "?") == 0) {
+    print_help();
+  } else if (strcasecmp(raw_line, "zero") == 0) {
+    g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
+    g_imu.yaw_rel_rad = 0.0f;
+    Serial.println("[IMU] Yaw heading zeroed.");
+  } else if (strcasecmp(raw_line, "imu") == 0) {
+    g_mode = RunMode::IMU_TEST;
+    g_bench_ch = -1;
+    Serial.println("[MODE] -> IMU telemetry (5 Hz). Send 's' to stop.");
+  } else if (strncasecmp(raw_line, "bench", 5) == 0) {
+    int ch = -1;
+    float delta = 0.0f;
+    if (sscanf(raw_line + 5, "%d %f", &ch, &delta) != 2 || ch < 0 || ch >= kActDim) {
+      Serial.println("[ERR] Usage: bench <ch 0..4> <delta_us>  (example: bench 0 +80)");
+      return;
+    }
+    float lim = (ch == 4) ? kBenchMaxHipDeltaUs : kBenchMaxLegDeltaUs;
+    delta = clamp_f32(delta, -lim, lim);
+    g_bench_ch = ch;
+    g_bench_delta_us = delta;
+    g_mode = RunMode::BENCH;
+    Serial.printf("[MODE] -> BENCH ch %d (%s, GPIO %d) sim_delta=%+.1f us -> target_hw=%.1f us\n",
+                  ch, kServoCal[ch].name, kServoCal[ch].gpio_pin,
+                  delta, sim_to_hw_pwm(ch, kSimCenterUs + delta));
+  } else if (strcasecmp(raw_line, "hang") == 0) {
+#if !CALIBRATION_VERIFIED
+    Serial.println("[BLOCKED] `hang` disabled because CALIBRATION_VERIFIED == 0.");
+    Serial.println("          Complete the bench checklist in README.md, then set");
+    Serial.println("          `#define CALIBRATION_VERIFIED 1` in include/robot_calibration.h.");
+#else
+    if (!imu_is_fresh(millis())) {
+      Serial.println("[BLOCKED] IMU not ready or timed out. Run `imu` first.");
+      return;
+    }
+    g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
+    reset_rl_internal_state();
+    g_mode = RunMode::HANG_RL;
+    Serial.println("[MODE] -> HANG_RL (50 Hz suspended RL, tilt cutoff warning-only). Send 's' to abort!");
+#endif
+  } else if (strcasecmp(raw_line, "walk") == 0) {
+#if !(CALIBRATION_VERIFIED && ALLOW_GROUND_WALK)
+    Serial.println("[BLOCKED] `walk` disabled by safety interlock.");
+    Serial.println("          Requires CALIBRATION_VERIFIED=1 AND ALLOW_GROUND_WALK=1 in include/robot_calibration.h.");
+    Serial.println("          Always use an overhead safety tether when testing on ground!");
+#else
+    if (!imu_is_fresh(millis())) {
+      Serial.println("[BLOCKED] IMU not ready or timed out.");
+      return;
+    }
+    if (g_imu.tilt_deg > 10.0f) {
+      Serial.printf("[BLOCKED] Stand robot upright before `walk` (current tilt=%.1f deg > 10 deg).\n",
+                    g_imu.tilt_deg);
+      return;
+    }
+    g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
+    reset_rl_internal_state();
+    g_mode = RunMode::WALK_RL;
+    Serial.println("[MODE] -> WALK_RL (50 Hz ground RL, hard tilt cutoff 26 deg). Send 's' to abort!");
+#endif
+  } else {
+    Serial.printf("[ERR] Unknown command: '%s'. Type 'help'.\n", raw_line);
+  }
+}
+
+void poll_serial() {
+  while (Serial.available() > 0) {
+    char c = static_cast<char>(Serial.read());
+    // Spacebar acts as instant panic stop without waiting for newline
+    if (c == ' ' && g_cmd_len == 0 && (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL)) {
+      enter_stop("instant spacebar panic stop");
+      continue;
+    }
+    if (c == '\r' || c == '\n') {
+      if (g_cmd_len > 0) {
+        g_cmd_buf[g_cmd_len] = '\0';
+        handle_command(g_cmd_buf);
+        g_cmd_len = 0;
+      }
+    } else if (g_cmd_len + 1 < sizeof(g_cmd_buf)) {
+      g_cmd_buf[g_cmd_len++] = c;
+    }
+  }
+}
+
+void log_telemetry(uint32_t now_ms) {
+  if (now_ms - g_last_log_ms < 200u) return;  // 5 Hz logging
+  g_last_log_ms = now_ms;
+
+  if (g_mode == RunMode::IMU_TEST) {
+    uint32_t age_q = g_imu.quat_valid ? (now_ms - g_imu.last_quat_ms) : 9999u;
+    uint32_t age_g = g_imu.gyro_valid ? (now_ms - g_imu.last_gyro_ms) : 9999u;
+    Serial.printf("[IMU] g=[%+.3f,%+.3f,%+.3f] w=[%+.2f,%+.2f,%+.2f] yaw=%+6.1fdeg tilt=%5.1fdeg age=(%u,%u)ms\n",
+                  g_imu.g_body[0], g_imu.g_body[1], g_imu.g_body[2],
+                  g_imu.gyro_body[0], g_imu.gyro_body[1], g_imu.gyro_body[2],
+                  g_imu.yaw_rel_rad * kRadToDeg, g_imu.tilt_deg, age_q, age_g);
+  } else if (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL) {
+    Serial.printf("[%s] step=%4u infer=%4uus tilt=%4.1fdeg yaw=%+5.1fdeg pwm=[%.0f,%.0f,%.0f,%.0f,%.0f]%s\n",
+                  mode_name(g_mode), g_rl.step_count, g_rl.last_infer_us,
+                  g_imu.tilt_deg, g_imu.yaw_rel_rad * kRadToDeg,
+                  g_rl.hw_pwm_us[0], g_rl.hw_pwm_us[1], g_rl.hw_pwm_us[2],
+                  g_rl.hw_pwm_us[3], g_rl.hw_pwm_us[4],
+                  (g_mode == RunMode::HANG_RL && g_imu.tilt_deg > kMaxSafeTiltDeg) ? " [TILT>26]" : "");
+  }
+}
+
+}  // namespace
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  // 1. Run deterministic MLP policy self-test
+  float selftest_err = 0.0f;
+  g_selftest_ok = run_policy_selftest(&selftest_err);
+  Serial.printf("[SELFTEST] %s (max_abs_err=%.2e, params=%u)\n",
+                g_selftest_ok ? "PASS" : "FAIL", selftest_err, kTotalParams);
+
+  // 2. Initialize BNO08x IMU (non-fatal if missing so `bench` servo testing still works!)
+  Wire.begin(kI2cSdaPin, kI2cSclPin);
+  Wire.setClock(400000);
+  if (g_imu_dev.begin(kBno08xAddr, Wire, kBno08xIntPin, kBno08xRstPin)) {
+    g_imu.ok = enable_imu_reports();
+    Serial.printf("[IMU] BNO08x found at 0x%02X, reports=%s\n",
+                  kBno08xAddr, g_imu.ok ? "OK" : "FAILED");
+  } else {
+    g_imu.ok = false;
+    Serial.printf("[IMU] WARNING: BNO08x not detected at 0x%02X (SDA=%d, SCL=%d). Only `bench` will work.\n",
+                  kBno08xAddr, kI2cSdaPin, kI2cSclPin);
+  }
+
+  // 3. Allocate PWM timers once & attach servos in STOP neutral hold
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+  attach_servos_if_needed();
+  g_mode = RunMode::STOP;
+  g_last_ctrl_ms = millis();
+  g_last_log_ms = millis();
+
+  print_help();
+}
+
+void loop() {
+  uint32_t now_ms = millis();
+  poll_serial();
+  poll_imu(now_ms);
+
+  if (now_ms - g_last_ctrl_ms < kControlPeriodMs) {
+    return;
+  }
+  g_last_ctrl_ms += kControlPeriodMs;
+  if (now_ms - g_last_ctrl_ms > 100u) {
+    // Prevent catch-up burst after long stall
+    g_last_ctrl_ms = now_ms;
+  }
+
+  switch (g_mode) {
+    case RunMode::OFF:
+      // Servos detached
+      break;
+
+    case RunMode::STOP:
+    case RunMode::IMU_TEST: {
+      float neutral[kActDim];
+      for (int i = 0; i < kActDim; ++i) {
+        neutral[i] = kServoCal[i].center_us;
+      }
+      write_hw_pwm_slewed(neutral, 5.0f);
+      break;
+    }
+
+    case RunMode::BENCH: {
+      float target[kActDim];
+      for (int i = 0; i < kActDim; ++i) {
+        float sim_us = (i == g_bench_ch) ? (kSimCenterUs + g_bench_delta_us) : kSimCenterUs;
+        target[i] = sim_to_hw_pwm(i, sim_us);
+      }
+      write_hw_pwm_slewed(target, 5.0f);
+      break;
+    }
+
+    case RunMode::HANG_RL:
+      step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false);
+      break;
+
+    case RunMode::WALK_RL:
+      step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/true);
+      break;
+  }
+
+  log_telemetry(now_ms);
+}

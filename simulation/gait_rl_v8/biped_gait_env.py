@@ -16,12 +16,38 @@ import robot_loader as robot  # noqa: E402
 SOLE_GEOMS = ("L0_foot_proxy", "L1_foot_proxy")
 
 
+def _euler_to_quat(roll_deg: float, pitch_deg: float, yaw_deg: float):
+    r, p, y = np.radians([roll_deg, pitch_deg, yaw_deg])
+    cr, sr = np.cos(r / 2.0), np.sin(r / 2.0)
+    cp, sp = np.cos(p / 2.0), np.sin(p / 2.0)
+    cy, sy = np.cos(y / 2.0), np.sin(y / 2.0)
+    return np.array([
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    ], dtype=np.float64)
+
+
+def _quat_mul(q1, q2):
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=np.float64)
+
+
 class BipedGaitV8Env(gym.Env):
     """3D 五舵机完整闭链双足步态环境（仅限仿真研究，未经实物硬件标定）。"""
 
-    def __init__(self, episode_seconds=8.0, foot_model="r20"):
+    def __init__(self, episode_seconds=8.0, foot_model="r20", domain_rand=False):
         super().__init__()
-        self.model, self.data = robot.load(hang=False, foot_model=foot_model)
+        self.foot_model = str(foot_model)
+        self.domain_rand = bool(domain_rand)
+        self.model, self.data = robot.load(hang=False, foot_model=self.foot_model)
         self.torso_id = self.model.body(robot.TORSO_BODY).id
         self.foot_ids = [self.model.body(name).id for name in robot.FOOT_BODIES]
         self.sole_geom_ids = [self.model.geom(name).id for name in SOLE_GEOMS]
@@ -34,8 +60,13 @@ class BipedGaitV8Env(gym.Env):
         self.control_dt = 0.02
         self.substeps = round(self.control_dt / self.model.opt.timestep)
         self.max_steps = round(episode_seconds / self.control_dt)
-        self.amp_us = np.array([155.0, 155.0, 155.0, 155.0, 25.0], dtype=np.float32)
-        self.slew_us = 5.0
+        self.base_amp_us = np.array([155.0, 155.0, 155.0, 155.0, 25.0], dtype=np.float32)
+        self.amp_us = self.base_amp_us.copy()
+        self.base_slew_us = 5.0
+        self.slew_us = self.base_slew_us
+        self.pwm_bias_us = np.zeros(5, dtype=np.float32)
+        self.action_delay_steps = 0
+        self.delayed_action = np.zeros(5, dtype=np.float32)
         self.gait_period_s = 1.4
         self.lift_cooldown_steps = 15
 
@@ -45,6 +76,7 @@ class BipedGaitV8Env(gym.Env):
         self.initial_x = 0.0
         self.initial_z = 0.0
         self.initial_sole_x = np.zeros(2)
+        self.initial_sole_z = np.zeros(2)
         self.consec_lift = np.zeros(2, dtype=np.int32)
         self.in_valid_lift = np.zeros(2, dtype=bool)
         self.last_lift_step = np.full(2, -100, dtype=np.int32)
@@ -63,6 +95,11 @@ class BipedGaitV8Env(gym.Env):
         mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_BODY, self.torso_id, vel6, 1)
         ang_vel = vel6[:3]
         yaw_rad = np.array([np.arctan2(rot[1, 0], rot[0, 0])], dtype=np.float32)
+        if self.domain_rand:
+            gravity_in_body = gravity_in_body + self.np_random.normal(0.0, 0.015, size=3)
+            gravity_in_body = gravity_in_body / max(float(np.linalg.norm(gravity_in_body)), 1e-6)
+            ang_vel = ang_vel + self.np_random.normal(0.0, 0.05, size=3)
+            yaw_rad = yaw_rad + self.np_random.normal(0.0, 0.02, size=1).astype(np.float32)
         servo_targets = self.servo.target_positions - self.servo.initial_positions
         phase_angle = 2.0 * np.pi * self.phase
         phase_obs = np.array([np.sin(phase_angle), np.cos(phase_angle)], dtype=np.float32)
@@ -74,12 +111,42 @@ class BipedGaitV8Env(gym.Env):
         super().reset(seed=seed)
         mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
         mujoco.mj_forward(self.model, self.data)
+        self.amp_us = self.base_amp_us.copy()
+        self.slew_us = self.base_slew_us
+        self.pwm_bias_us = np.zeros(5, dtype=np.float32)
+        self.action_delay_steps = 0
+        self.delayed_action = np.zeros(5, dtype=np.float32)
+
+        if self.domain_rand:
+            roll_d = float(self.np_random.uniform(-2.0, 2.0))
+            pitch_d = float(self.np_random.uniform(-2.0, 2.0))
+            yaw_d = float(self.np_random.uniform(-5.0, 5.0))
+            dq = _euler_to_quat(roll_d, pitch_d, yaw_d)
+            self.data.qpos[3:7] = _quat_mul(dq, self.data.qpos[3:7])
+            mujoco.mj_forward(self.model, self.data)
+            raw_z = robot.foot_raw_z_min_m(self.data, self.foot_mesh_gids, self.foot_hull_verts)
+            min_z = float(np.min(raw_z))
+            if min_z < 0.0:
+                self.data.qpos[2] -= min_z
+                mujoco.mj_forward(self.model, self.data)
+            self.amp_us = (self.base_amp_us * self.np_random.uniform(0.92, 1.08, size=5)).astype(np.float32)
+            self.slew_us = float(self.np_random.uniform(4.2, 5.8))
+            self.pwm_bias_us = np.array([
+                self.np_random.uniform(-8.0, 8.0),
+                self.np_random.uniform(-8.0, 8.0),
+                self.np_random.uniform(-8.0, 8.0),
+                self.np_random.uniform(-8.0, 8.0),
+                self.np_random.uniform(-3.0, 3.0),
+            ], dtype=np.float32)
+            self.action_delay_steps = int(self.np_random.integers(0, 2))
+
         self.servo = robot.make_servo(self.model, self.data)
         self.pwm_us = np.full(5, robot.CENTER_US)
         self.prev_action = np.zeros(5, dtype=np.float32)
         self.initial_x = float(self.data.xpos[self.torso_id, 0])
         self.initial_z = float(self.data.xpos[self.torso_id, 2])
         self.initial_sole_x = self.data.geom_xpos[self.sole_geom_ids, 0].copy()
+        self.initial_sole_z = self.data.geom_xpos[self.sole_geom_ids, 2].copy()
         self.consec_lift = np.zeros(2, dtype=np.int32)
         self.in_valid_lift = np.zeros(2, dtype=bool)
         self.last_lift_step = np.full(2, -100, dtype=np.int32)
@@ -98,7 +165,9 @@ class BipedGaitV8Env(gym.Env):
         y_before = float(self.data.xpos[self.torso_id, 1])
         soles_before = self.data.geom_xpos[self.sole_geom_ids].copy()
 
-        desired_pwm = robot.CENTER_US + self.amp_us * action
+        exec_action = self.delayed_action if self.action_delay_steps > 0 else action
+        self.delayed_action = action.copy()
+        desired_pwm = robot.CENTER_US + self.pwm_bias_us + self.amp_us * exec_action
         self.pwm_us = self.pwm_us + np.clip(desired_pwm - self.pwm_us, -self.slew_us, self.slew_us)
         self.servo.set_pulse_us(self.pwm_us)
 
@@ -148,15 +217,18 @@ class BipedGaitV8Env(gym.Env):
 
         gait_term = 0.0
         step_bonus = 0.0
+        sole_z_rise = np.maximum(0.0, soles_after[:, 2] - self.initial_sole_z)
         for leg in (0, 1):
             other = 1 - leg
             sup = float(np.clip(foot_force[other] / 10.0, 0.0, 1.0))
             unl = float(np.clip(1.0 - foot_force[leg] / 3.0, 0.0, 1.0))
-            lift_h = float(np.clip((true_clearance[leg] - 0.0005) / 0.0055, 0.0, 1.0))
+            lift_h = float(np.clip(true_clearance[leg] / 0.005, 0.0, 1.0))
             fwd_swing = float(np.clip(sole_vel_x[leg] / 0.06, 0.0, 1.0))
             is_next_alt = (self.last_lifted_leg == -1) or (leg != self.last_lifted_leg)
-            alt_mult = 1.0 if is_next_alt else 0.25
-            gait_term += sup * unl * lift_h * (4.0 + 1.5 * fwd_swing) * alt_mult * straight_w
+            # 严格交替门控：同脚连抬奖励归零(0.0)，仅对下一只该轮换的脚给真净空分与微抬桥接引导
+            if is_next_alt:
+                bridge = 0.35 * float(np.clip(sole_z_rise[leg] / 0.006, 0.0, 1.0)) if self.last_lifted_leg != -1 else 0.0
+                gait_term += sup * unl * (bridge + lift_h * (4.0 + 1.5 * fwd_swing)) * straight_w
 
             valid_frame = (
                 (true_clearance[leg] >= 0.002)
@@ -180,7 +252,6 @@ class BipedGaitV8Env(gym.Env):
                         step_bonus += 1.20 + (0.60 if sole_dx >= 0.010 else 0.0)
                         self.alt_steps_ok += 1
                     else:
-                        step_bonus += 0.15
                         self.same_leg_lifts += 1
                     self.last_lifted_leg = leg
             else:
