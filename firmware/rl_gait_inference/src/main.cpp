@@ -6,7 +6,7 @@
 //       * Boot-time MLP float32 numerical self-test
 //       * Hardware calibration interlocks (CALIBRATION_VERIFIED & ALLOW_GROUND_WALK)
 //       * BNO08x IMU timeout (> 100 ms -> immediate STOP)
-//       * Torso tilt cutoff (> 26 deg in WALK_RL -> immediate STOP)
+//       * Torso tilt cutoff (> kMaxSafeTiltDeg, default 28 deg in WALK_RL -> immediate STOP)
 //       * NaN / Inf guard on IMU inputs and MLP outputs
 //       * Per-channel slew limiter & hard mechanical PWM clamps
 //   - Serial Monitor (115200 baud) commands:
@@ -454,7 +454,8 @@ void handle_command(const char* raw_line) {
     g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
     reset_rl_internal_state();
     g_mode = RunMode::WALK_RL;
-    Serial.println("[MODE] -> WALK_RL (50 Hz ground RL, hard tilt cutoff 26 deg). Send 's' to abort!");
+    Serial.printf("[MODE] -> WALK_RL (50 Hz ground RL, hard tilt cutoff %.1f deg). Send 's' to abort!\n",
+                  kMaxSafeTiltDeg);
 #endif
   } else {
     Serial.printf("[ERR] Unknown command: '%s'. Type 'help'.\n", raw_line);
@@ -498,7 +499,7 @@ void log_telemetry(uint32_t now_ms) {
                   g_imu.tilt_deg, g_imu.yaw_rel_rad * kRadToDeg,
                   g_rl.hw_pwm_us[0], g_rl.hw_pwm_us[1], g_rl.hw_pwm_us[2],
                   g_rl.hw_pwm_us[3], g_rl.hw_pwm_us[4],
-                  (g_mode == RunMode::HANG_RL && g_imu.tilt_deg > kMaxSafeTiltDeg) ? " [TILT>26]" : "");
+                  (g_mode == RunMode::HANG_RL && g_imu.tilt_deg > kMaxSafeTiltDeg) ? " [TILT>LIM]" : "");
   }
 }
 

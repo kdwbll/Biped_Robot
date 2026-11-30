@@ -462,9 +462,9 @@ python simulation/gait_rl_v8/replay_gait_v8.py --foot-model r10
 - **独立 ESP32 推理工程与电控标定清单（[`firmware/rl_gait_inference/`](firmware/rl_gait_inference/README.md)）**：
   - 不修改原有 `firmware/src/main.cpp`，直接用 VS Code PlatformIO 打开 `firmware/rl_gait_inference/` 即可编译烧录。
   - 由 [`simulation/gait_rl_v8/export_esp32_policy.py`](simulation/gait_rl_v8/export_esp32_policy.py) 导出 `19 → 128 → 128 → 5` Tanh MLP（`19,717` float32 / `77.0 KiB` Flash，0 字节动态堆内存）；128 组随机观测与 `SB3 PPO.predict` 误差 `4.77e-7`，400 步闭环观测重建误差 `3.87e-7`。
-  - 内置双编译期安全锁（默认 `CALIBRATION_VERIFIED = 0`、`ALLOW_GROUND_WALK = 0`）、串口台架命令（`s` 急停回中位、`x` 卸力、`imu` 轴向核查、`bench <ch> <delta>` 单路微调、`hang` 悬空 RL、`walk` 拴绳下地）及独立安全壳（倾角 `> 26°`、IMU 超时 `> 100 ms`、NaN 守卫、斜率限速与硬限幅）。
+  - 内置双编译期安全锁（默认 `CALIBRATION_VERIFIED = 0`、`ALLOW_GROUND_WALK = 0`）、串口台架命令（`s` 急停回中位、`x` 卸力、`imu` 轴向核查、`bench <ch> <delta>` 单路微调、`hang` 悬空 RL、`walk` 拴绳下地）及独立安全壳（倾角 `> 28°` 对齐仿真终止线、IMU 超时 `> 100 ms`、NaN 守卫、斜率限速与硬限幅）。
 - **重要局限与安全边界**：
-  - 当前导出权重来自理想 MuJoCo 仿真，工作倾角峰值约 `26°`（离 `28°` 终止线裕度较窄），且尚未核实实物舵机 180°/270° 行程、引脚映射、齿隙与供电跌落。**严禁跳过 [`firmware/rl_gait_inference/README.md`](firmware/rl_gait_inference/README.md) 中的悬空标定表直接下地行走**；电控队友填完标定表回传实测参数后，仿真端将补一轮针对实物参数的微调并重新导出 `policy_weights.h`。
+  - 当前导出权重来自理想 MuJoCo 仿真，正常步态倾角峰值已达 `26.19°`（距 `28°` 停机线仅剩 `1.8°` 裕度），且尚未核实实物舵机 180°/270° 行程、引脚映射、齿隙与供电跌落。**严禁跳过 [`firmware/rl_gait_inference/README.md`](firmware/rl_gait_inference/README.md) 中的悬空标定表直接下地行走**；后续仿真端需先压低工作倾角留出抗扰余量，再结合电控回传的实测参数补一轮微调并重新导出 `policy_weights.h`。
 
 常用命令（仓库根目录执行，均不启动训练或烧录）：
 

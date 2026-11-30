@@ -105,7 +105,11 @@ static constexpr uint32_t kControlPeriodMs = 20u;     // 50 Hz (matches MuJoCo c
 static constexpr float kControlDtSec = 0.02f;
 static constexpr float kGaitPeriodSec = 1.4f;         // Matches MuJoCo gait_period_s = 1.4 s
 
-static constexpr float kMaxSafeTiltDeg = 26.0f;       // Hard cutoff in WALK_RL (MuJoCo terminates at 28 deg)
+// Aligned with MuJoCo termination (28.0 deg). Note: the exported r10_strict_alt_524k
+// baseline reaches 26.19 deg peak tilt in nominal 8s/40s simulation, so setting this
+// below 26.5 deg would false-trip during normal stepping. Tighten back toward 24-25 deg
+// once a lower-tilt policy is trained and exported.
+static constexpr float kMaxSafeTiltDeg = 28.0f;       // Hard cutoff in WALK_RL (matches MuJoCo 28 deg)
 static constexpr uint32_t kImuTimeoutMs = 100u;       // Hard cutoff if IMU stalls > 100 ms
 static constexpr float kBenchMaxLegDeltaUs = 150.0f;  // Max manual bench test offset for ch 0..3
 static constexpr float kBenchMaxHipDeltaUs = 40.0f;   // Max manual bench test offset for ch 4 (protect gears!)

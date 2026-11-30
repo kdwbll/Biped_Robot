@@ -23,7 +23,7 @@
 | `zero` | 将当前朝向清零为 `yaw = 0°` | 随时可用 |
 | `bench <ch> <delta>` | 单通道微调测试（如 `bench 0 +80`，`bench 4 +20`） | 随时可用（限幅保护） |
 | `hang` | **悬空** 50 Hz RL 闭环测试（仅报警不切断大倾角） | 需 `CALIBRATION_VERIFIED = 1` |
-| `walk` | **下地拴绳** 50 Hz RL 步态（倾角 `> 26°` 自动停机） | 需 `CALIBRATION_VERIFIED = 1` 且 `ALLOW_GROUND_WALK = 1` |
+| `walk` | **下地拴绳** 50 Hz RL 步态（倾角 `> 28°` 自动停机，与仿真终止线对齐） | 需 `CALIBRATION_VERIFIED = 1` 且 `ALLOW_GROUND_WALK = 1` |
 | `help` | 打印菜单、当前锁状态与 5 通道参数表 | 随时可用 |
 
 ---
