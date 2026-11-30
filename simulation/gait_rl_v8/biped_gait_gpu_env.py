@@ -63,7 +63,7 @@ def _batch_quat_mul(q1, q2):
 class BipedGaitV8GpuVecEnv(VecEnv):
     """基于 MuJoCo Warp 的并行 3D 双足步态训练环境（仅限仿真，非实物安全控制）。"""
 
-    def __init__(self, n_envs=256, episode_seconds=8.0, foot_model="r20", domain_rand=False, seed=42):
+    def __init__(self, n_envs=256, episode_seconds=8.0, foot_model="r20", domain_rand=False, tilt_guard=False, seed=42):
         self.wp = _init_warp_ascii_safe()
         import mujoco_warp as mjw
         from sector_warp_servo_kernels import servo_step, update_pwm_targets
@@ -77,6 +77,7 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         self.n_envs = int(n_envs)
         self.foot_model = str(foot_model)
         self.domain_rand = bool(domain_rand)
+        self.tilt_guard = bool(tilt_guard)
         self.rng = np.random.default_rng(int(seed))
         self.render_mode = None
         self.control_dt = 0.02
@@ -378,6 +379,8 @@ class BipedGaitV8GpuVecEnv(VecEnv):
         gait_term = np.zeros(self.n_envs, dtype=np.float32)
         step_bonus = np.zeros(self.n_envs, dtype=np.float32)
         sole_z_rise = np.maximum(0.0, soles_after[:, :, 2] - self.env_initial_sole_z)
+        tilt_gait_gate = np.exp(-((np.maximum(0.0, tilt_deg - 21.0) / 2.2) ** 2)) if self.tilt_guard else 1.0
+        valid_tilt_lim = 23.0 if self.tilt_guard else 26.0
         for leg in (0, 1):
             other = 1 - leg
             sup = np.clip(foot_force[:, other] / 10.0, 0.0, 1.0)
@@ -391,13 +394,13 @@ class BipedGaitV8GpuVecEnv(VecEnv):
                 0.35 * np.clip(sole_z_rise[:, leg] / 0.006, 0.0, 1.0),
                 0.0,
             )
-            gait_term += (sup * unl * (bridge + lift_h * (4.0 + 1.5 * fwd_swing)) * alt_mult * straight_w).astype(np.float32)
+            gait_term += (sup * unl * (bridge + lift_h * (4.0 + 1.5 * fwd_swing)) * alt_mult * straight_w * tilt_gait_gate).astype(np.float32)
 
             valid_frame = (
                 (true_clearance[:, leg] >= 0.002)
                 & (foot_force[:, leg] < 0.5)
                 & (foot_force[:, other] > 5.0)
-                & (tilt_deg < 26.0)
+                & (tilt_deg < valid_tilt_lim)
             )
             self.consec_lift[:, leg] = np.where(valid_frame, self.consec_lift[:, leg] + 1, 0)
             self.in_valid_lift[:, leg] = np.where(valid_frame, self.in_valid_lift[:, leg], False)
@@ -419,14 +422,17 @@ class BipedGaitV8GpuVecEnv(VecEnv):
                 self.last_lifted_leg[trigger] = leg
 
         foot_split_excess = np.maximum(0.0, np.abs(soles_after[:, 0, 0] - soles_after[:, 1, 0]) - 0.045)
-        excess_tilt = np.clip((tilt_deg - 23.0) / 5.0, 0.0, 1.0)
+        if self.tilt_guard:
+            excess_tilt_pen = 3.50 * (np.clip((tilt_deg - 20.5) / 4.5, 0.0, 1.0) ** 2)
+        else:
+            excess_tilt_pen = 0.30 * np.clip((tilt_deg - 23.0) / 5.0, 0.0, 1.0)
         reg_penalty = (
             0.08 * action_jerk
             + 0.12 * np.minimum(yaw_rate, 1.5)
             + 0.04 * np.minimum(roll_pitch_speed, 2.5)
             + 0.15 * np.minimum(side_vel, 0.5)
             + 2.5 * np.minimum(foot_split_excess, 0.10)
-            + 0.30 * excess_tilt
+            + excess_tilt_pen
         )
 
         step_rate = np.maximum(-2.5, alive_term + vel_term + gait_term - reg_penalty)

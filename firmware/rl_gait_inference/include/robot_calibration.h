@@ -42,11 +42,13 @@ static constexpr int kBno08xRstPin = 18;      // Set to -1 if RST pin is not wir
 //   v_body = M * v_imu
 // Robot body frame (MUST match MuJoCo simulation):
 //   +X = Forward (nose),  +Y = Left,  +Z = Up
-// Verification using `imu` command:
+// Verification using `imu` command (body frame: +X Forward, +Y Left, +Z Up):
 //   - Standing upright   : g_body ~ [ 0.00,  0.00, -1.00], tilt ~ 0 deg
-//   - Lean nose FORWARD  : g_body.x > 0 (e.g. +0.17 at 10 deg), gyro_body.y > 0 while pitching forward
-//   - Lean RIGHT side dn : g_body.y < 0 (e.g. -0.17 at 10 deg), gyro_body.x > 0 while rolling right
-//   - Turn nose LEFT     : yaw_deg increases (+), gyro_body.z > 0 while turning left
+//   - Pitch FORWARD  10d : g_body.x > 0 (+0.17), gyro_body.y > 0 while pitching forward
+//   - Pitch BACKWARD 10d : g_body.x < 0 (-0.17), gyro_body.y < 0 while pitching backward
+//   - Roll  LEFT dn  10d : g_body.y > 0 (+0.17), gyro_body.x < 0 while rolling left
+//   - Roll  RIGHT dn 10d : g_body.y < 0 (-0.17), gyro_body.x > 0 while rolling right
+//   - Yaw   LEFT     30d : yaw_deg > 0 (+30 deg), gyro_body.z > 0 while turning left
 static constexpr float kImuToBody[3][3] = {
     { 1.0f,  0.0f,  0.0f },
     { 0.0f,  1.0f,  0.0f },
@@ -62,10 +64,15 @@ static constexpr float kImuToBody[3][3] = {
 //      ch 3: L1_knee  (Right lower/knee servo)
 //      ch 4: hip      (Central yaw/rotation servo)
 //
-//    WARNING:
-//    - Original firmware/src/main.cpp had conflicting left/right comments on GPIO 12 & 27,
-//      and mapped servo1/2 to right leg while RL maps ch 0/1 to left leg!
-//    - GPIO 12 is an ESP32 boot strapping pin (MTDI); verify your actual PCB/breadboard wiring!
+//    NOTE ON DEFAULT GPIO MAPPING [14, 27, 13, 12, 26]:
+//    - In upstream XRobots Robot003.ino / kinematics.ino (and firmware/src/main.cpp),
+//      the comments beside attach(12) and attach(27) swapped left/right, whereas the
+//      actual kinematics() control code drives:
+//        leg 2 (left)  : servo3 (GPIO 14, upper), servo4 (GPIO 27, lower)
+//        leg 1 (right) : servo1 (GPIO 13, upper), servo2 (GPIO 12, lower)
+//        rotation axis : servo5 (GPIO 26)
+//    - Final GPIO pins MUST still be confirmed channel-by-channel on hardware (`bench`).
+//    - GPIO 12 is an ESP32 boot strapping pin (MTDI); verify power-on boot behavior!
 // ============================================================================
 struct ServoChannelCal {
   const char* name;
@@ -80,11 +87,11 @@ struct ServoChannelCal {
 
 static constexpr ServoChannelCal kServoCal[5] = {
     // name        pin  center_us  dir_sign  min_us   max_us   rl_amp_us  rl_slew_us
-    {"L0_upper",   14,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 0: Left upper
-    {"L0_knee",    12,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 1: Left lower (CHECK GPIO12!)
-    {"L1_upper",   13,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 2: Right upper
-    {"L1_knee",    27,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 3: Right lower
-    {"hip_yaw",    26,  1500.0f,   +1.0f,   1420.0f, 1580.0f,   25.0f,    5.0f},  // ch 4: Central hip rotation
+    {"L0_upper",   14,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 0: Left upper  (upstream servo3)
+    {"L0_knee",    27,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 1: Left lower  (upstream servo4)
+    {"L1_upper",   13,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 2: Right upper (upstream servo1)
+    {"L1_knee",    12,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 3: Right lower (upstream servo2; CHECK GPIO12!)
+    {"hip_yaw",    26,  1500.0f,   +1.0f,   1420.0f, 1580.0f,   25.0f,    5.0f},  // ch 4: Central hip (upstream servo5)
 };
 
 // ============================================================================
@@ -93,8 +100,8 @@ static constexpr ServoChannelCal kServoCal[5] = {
 // ============================================================================
 static constexpr float kSimCenterUs = 1500.0f;
 static constexpr float kSimSpanUs = 2000.0f;  // 500..2500 us full PWM span
-// NOTE: Simulation assumes 270 deg full travel across 500..2500 us.
-// If your real servos are 180 deg, verify with `bench` and retrain/re-export the RL policy!
+// Teammate-reported nominal servo travel: 270 deg across 500..2500 us (~7.41 us/deg).
+// Still verify actual delta_us -> deg near neutral after assembly to calibrate rl_amp_us!
 static constexpr float kServoTravelRad = 270.0f * (3.14159265358979323846f / 180.0f);
 static constexpr float kServoNoLoadSpeedRadS = (60.0f * (3.14159265358979323846f / 180.0f)) / 0.26f;
 

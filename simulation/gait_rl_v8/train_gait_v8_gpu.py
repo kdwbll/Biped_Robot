@@ -139,6 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description="第 8 轮 MuJoCo Warp GPU 步态训练脚本（手动运行）。")
     parser.add_argument("--foot-model", choices=sorted(robot.FOOT_MODELS), default="r20", help="足底仿真模型（默认 r20，可选 r10）")
     parser.add_argument("--domain-rand", action="store_true", help="开启域随机化（初始姿态/IMU噪声/0~20ms延迟/舵机零偏与幅值限速扰动）")
+    parser.add_argument("--tilt-guard", action="store_true", help="开启倾角裕度约束（>20.5°二次惩罚、>21.5°平滑压低抬脚分、有效抬脚倾角限23.5°）")
     parser.add_argument("--n-envs", type=int, default=256)
     parser.add_argument("--episode-seconds", type=float, default=8.0)
     parser.add_argument("--n-steps", type=int, default=64)
@@ -156,6 +157,7 @@ def main():
         episode_seconds=args.episode_seconds,
         foot_model=args.foot_model,
         domain_rand=args.domain_rand,
+        tilt_guard=args.tilt_guard,
         seed=args.seed,
     )
     env = VecMonitor(raw_env)
@@ -222,6 +224,7 @@ def main():
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "foot_model": args.foot_model,
         "domain_rand": bool(args.domain_rand),
+        "tilt_guard": bool(args.tilt_guard),
         "model_metadata": meta,
         "start_checkpoint": start_ckpt,
         "start_policy_sha256": start_policy_sha256,

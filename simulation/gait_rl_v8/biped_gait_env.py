@@ -43,10 +43,11 @@ def _quat_mul(q1, q2):
 class BipedGaitV8Env(gym.Env):
     """3D 五舵机完整闭链双足步态环境（仅限仿真研究，未经实物硬件标定）。"""
 
-    def __init__(self, episode_seconds=8.0, foot_model="r20", domain_rand=False):
+    def __init__(self, episode_seconds=8.0, foot_model="r20", domain_rand=False, tilt_guard=False):
         super().__init__()
         self.foot_model = str(foot_model)
         self.domain_rand = bool(domain_rand)
+        self.tilt_guard = bool(tilt_guard)
         self.model, self.data = robot.load(hang=False, foot_model=self.foot_model)
         self.torso_id = self.model.body(robot.TORSO_BODY).id
         self.foot_ids = [self.model.body(name).id for name in robot.FOOT_BODIES]
@@ -218,6 +219,8 @@ class BipedGaitV8Env(gym.Env):
         gait_term = 0.0
         step_bonus = 0.0
         sole_z_rise = np.maximum(0.0, soles_after[:, 2] - self.initial_sole_z)
+        tilt_gait_gate = float(np.exp(-((max(0.0, tilt_deg - 21.0) / 2.2) ** 2))) if self.tilt_guard else 1.0
+        valid_tilt_lim = 23.0 if self.tilt_guard else 26.0
         for leg in (0, 1):
             other = 1 - leg
             sup = float(np.clip(foot_force[other] / 10.0, 0.0, 1.0))
@@ -228,13 +231,13 @@ class BipedGaitV8Env(gym.Env):
             # 严格交替门控：同脚连抬奖励归零(0.0)，仅对下一只该轮换的脚给真净空分与微抬桥接引导
             if is_next_alt:
                 bridge = 0.35 * float(np.clip(sole_z_rise[leg] / 0.006, 0.0, 1.0)) if self.last_lifted_leg != -1 else 0.0
-                gait_term += sup * unl * (bridge + lift_h * (4.0 + 1.5 * fwd_swing)) * straight_w
+                gait_term += sup * unl * (bridge + lift_h * (4.0 + 1.5 * fwd_swing)) * straight_w * tilt_gait_gate
 
             valid_frame = (
                 (true_clearance[leg] >= 0.002)
                 and (foot_force[leg] < 0.5)
                 and (foot_force[other] > 5.0)
-                and (tilt_deg < 26.0)
+                and (tilt_deg < valid_tilt_lim)
             )
             if valid_frame:
                 self.consec_lift[leg] += 1
@@ -259,14 +262,17 @@ class BipedGaitV8Env(gym.Env):
                 self.in_valid_lift[leg] = False
 
         foot_split_excess = max(0.0, abs(float(soles_after[0, 0] - soles_after[1, 0])) - 0.045)
-        excess_tilt = float(np.clip((tilt_deg - 23.0) / 5.0, 0.0, 1.0))
+        if self.tilt_guard:
+            excess_tilt_pen = 3.50 * (float(np.clip((tilt_deg - 20.5) / 4.5, 0.0, 1.0)) ** 2)
+        else:
+            excess_tilt_pen = 0.30 * float(np.clip((tilt_deg - 23.0) / 5.0, 0.0, 1.0))
         reg_penalty = (
             0.08 * action_jerk
             + 0.12 * min(yaw_rate, 1.5)
             + 0.04 * min(roll_pitch_speed, 2.5)
             + 0.15 * min(side_vel, 0.5)
             + 2.5 * min(foot_split_excess, 0.10)
-            + 0.30 * excess_tilt
+            + excess_tilt_pen
         )
 
         step_rate = max(-2.5, alive_term + vel_term + gait_term - reg_penalty)
