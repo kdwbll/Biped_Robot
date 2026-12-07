@@ -1,7 +1,7 @@
 // Standalone ESP32 50 Hz RL Gait Inference & Safe Bench-Test Firmware
 //
 // Safety architecture:
-//   - Boots in STOP (neutral hold) with servos slewed smoothly to calibrated center_us.
+//   - Boots in OFF with servo outputs detached.
 //   - Independent hard safety shell enforces:
 //       * Boot-time MLP float32 numerical self-test
 //       * Hardware calibration interlocks (CALIBRATION_VERIFIED & ALLOW_GROUND_WALK)
@@ -84,7 +84,7 @@ Servo g_servos[kActDim];
 bool g_servos_attached = false;
 bool g_selftest_ok = false;
 
-RunMode g_mode = RunMode::STOP;
+RunMode g_mode = RunMode::OFF;
 ImuState g_imu;
 RlState g_rl;
 
@@ -190,6 +190,8 @@ bool enable_imu_reports() {
   ok_rot = g_imu_dev.enableRotationVector(10);      // 100 Hz (9-DOF with magnetometer)
 #endif
   bool ok_gyro = g_imu_dev.enableGyro(10);          // 100 Hz calibrated gyro (rad/s)
+  Serial.printf("[IMU] report enable: rotation=%s gyro=%s\n",
+                ok_rot ? "OK" : "FAILED", ok_gyro ? "OK" : "FAILED");
   return ok_rot && ok_gyro;
 }
 
@@ -239,15 +241,21 @@ void update_imu_body_frame() {
 }
 
 void poll_imu(uint32_t now_ms) {
-  if (!g_imu.ok) return;
+  // Leave a gap between bus reads when polling without the interrupt.
+  static uint32_t last_poll_ms = 0;
+  constexpr uint32_t kImuPollIntervalMs = 2;
+  if (!g_imu.ok || now_ms - last_poll_ms < kImuPollIntervalMs) return;
+  last_poll_ms = now_ms;
 
   if (g_imu_dev.wasReset()) {
+    g_imu.quat_valid = false;
+    g_imu.gyro_valid = false;
     Serial.println("[IMU] BNO08x reset detected, re-enabling reports...");
-    enable_imu_reports();
+    g_imu.ok = enable_imu_reports();
+    return;
   }
 
-  // Drain queued sensor events (cap iterations to avoid starving control loop)
-  for (int iter = 0; iter < 16 && g_imu_dev.getSensorEvent(); ++iter) {
+  if (g_imu_dev.getSensorEvent()) {
     uint8_t id = g_imu_dev.getSensorEventID();
 #if USE_GAME_ROTATION_VECTOR
     if (id == SENSOR_REPORTID_GAME_ROTATION_VECTOR) {
@@ -290,6 +298,51 @@ bool imu_is_fresh(uint32_t now_ms) {
     if (!std::isfinite(g_imu.g_body[i]) || !std::isfinite(g_imu.gyro_body[i])) return false;
   }
   return std::isfinite(g_imu.yaw_rel_rad) && std::isfinite(g_imu.tilt_deg);
+}
+
+void initialize_imu() {
+  Wire.begin(kI2cSdaPin, kI2cSclPin);
+  Wire.setClock(400000);
+
+  constexpr int kMaxAttempts = 3;
+  constexpr uint32_t kFirstSampleTimeoutMs = 500;
+  for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+    g_imu.quat_valid = false;
+    g_imu.gyro_valid = false;
+
+    // Allow BNO08x startup to finish before SparkFun sends its I2C soft reset.
+    if (kBno08xRstPin >= 0) {
+      pinMode(kBno08xRstPin, OUTPUT);
+      digitalWrite(kBno08xRstPin, LOW);
+      delay(20);
+      digitalWrite(kBno08xRstPin, HIGH);
+      delay(300);
+    }
+    if (!g_imu_dev.begin(kBno08xAddr, Wire, kBno08xIntPin, -1)) {
+      Serial.printf("[IMU] init attempt %d: no BNO08x at 0x%02X or handshake failed\n",
+                    attempt, kBno08xAddr);
+      continue;
+    }
+
+    // An initial reset is expected. A later reset must invalidate old samples.
+    g_imu_dev.wasReset();
+    g_imu.ok = enable_imu_reports();
+    const uint32_t start_ms = millis();
+    while (g_imu.ok && millis() - start_ms < kFirstSampleTimeoutMs) {
+      poll_imu(millis());
+      if (imu_is_fresh(millis())) {
+        Serial.printf("[IMU] BNO08x ready at 0x%02X: rotation and gyro streaming (attempt %d)\n",
+                      kBno08xAddr, attempt);
+        return;
+      }
+      delay(1);
+    }
+    Serial.printf("[IMU] init attempt %d: fresh rotation and gyro samples not available\n", attempt);
+  }
+  g_imu.ok = false;
+  g_imu.quat_valid = false;
+  g_imu.gyro_valid = false;
+  Serial.println("[IMU] unavailable; recheck power and wiring before restarting.");
 }
 
 void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
@@ -403,9 +456,9 @@ void handle_command(const char* raw_line) {
     g_imu.yaw_rel_rad = 0.0f;
     Serial.println("[IMU] Yaw heading zeroed.");
   } else if (strcasecmp(raw_line, "imu") == 0) {
+    enter_off("IMU telemetry requested");
     g_mode = RunMode::IMU_TEST;
-    g_bench_ch = -1;
-    Serial.println("[MODE] -> IMU telemetry (5 Hz). Send 's' to stop.");
+    Serial.println("[MODE] -> IMU telemetry (5 Hz), servos detached. Send 'x' to exit.");
   } else if (strncasecmp(raw_line, "bench", 5) == 0) {
     int ch = -1;
     float delta = 0.0f;
@@ -515,26 +568,15 @@ void setup() {
   Serial.printf("[SELFTEST] %s (max_abs_err=%.2e, params=%u)\n",
                 g_selftest_ok ? "PASS" : "FAIL", selftest_err, kTotalParams);
 
-  // 2. Initialize BNO08x IMU (non-fatal if missing so `bench` servo testing still works!)
-  Wire.begin(kI2cSdaPin, kI2cSclPin);
-  Wire.setClock(400000);
-  if (g_imu_dev.begin(kBno08xAddr, Wire, kBno08xIntPin, kBno08xRstPin)) {
-    g_imu.ok = enable_imu_reports();
-    Serial.printf("[IMU] BNO08x found at 0x%02X, reports=%s\n",
-                  kBno08xAddr, g_imu.ok ? "OK" : "FAILED");
-  } else {
-    g_imu.ok = false;
-    Serial.printf("[IMU] WARNING: BNO08x not detected at 0x%02X (SDA=%d, SCL=%d). Only `bench` will work.\n",
-                  kBno08xAddr, kI2cSdaPin, kI2cSclPin);
-  }
+  // 2. Initialize the IMU and confirm real samples before reporting readiness.
+  initialize_imu();
 
-  // 3. Allocate PWM timers once & attach servos in STOP neutral hold
+  // 3. Allocate timers for explicit actuator modes.
   ESP32PWM::allocateTimer(0);
   ESP32PWM::allocateTimer(1);
   ESP32PWM::allocateTimer(2);
   ESP32PWM::allocateTimer(3);
-  attach_servos_if_needed();
-  g_mode = RunMode::STOP;
+  enter_off("startup");
   g_last_ctrl_ms = millis();
   g_last_log_ms = millis();
 
@@ -557,11 +599,11 @@ void loop() {
 
   switch (g_mode) {
     case RunMode::OFF:
+    case RunMode::IMU_TEST:
       // Servos detached
       break;
 
-    case RunMode::STOP:
-    case RunMode::IMU_TEST: {
+    case RunMode::STOP: {
       float neutral[kActDim];
       for (int i = 0; i < kActDim; ++i) {
         neutral[i] = kServoCal[i].center_us;
