@@ -29,7 +29,9 @@ namespace biped_rl {
 static constexpr int kI2cSdaPin = 21;
 static constexpr int kI2cSclPin = 22;
 static constexpr uint8_t kBno08xAddr = 0x4B;  // 0x4B (default) or 0x4A
-static constexpr int kBno08xIntPin = 19;      // Set to -1 if INT pin is not wired
+// Poll at 400 kHz: SparkFun 1.0.6 can time out and reset the sensor when
+// waiting for INT before sending its report-enable commands.
+static constexpr int kBno08xIntPin = -1;     // INT may stay wired to GPIO19.
 static constexpr int kBno08xRstPin = 18;      // Set to -1 if RST pin is not wired
 
 // 1 = Game Rotation Vector (accel + gyro, NO magnetometer -> immune to indoor motor/desk magnet drift)
