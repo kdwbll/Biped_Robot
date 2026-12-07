@@ -51,9 +51,10 @@ static constexpr int kBno08xRstPin = 18;      // Set to -1 if RST pin is not wir
 //   - Roll  LEFT dn  10d : g_body.y > 0 (+0.17), gyro_body.x < 0 while rolling left
 //   - Roll  RIGHT dn 10d : g_body.y < 0 (-0.17), gyro_body.x > 0 while rolling right
 //   - Yaw   LEFT     30d : yaw_deg > 0 (+30 deg), gyro_body.z > 0 while turning left
+// R10 installation: forward tilt raises IMU Y; left tilt lowers IMU X.
 static constexpr float kImuToBody[3][3] = {
-    { 1.0f,  0.0f,  0.0f },
     { 0.0f,  1.0f,  0.0f },
+    {-1.0f,  0.0f,  0.0f },
     { 0.0f,  0.0f,  1.0f },
 };
 
