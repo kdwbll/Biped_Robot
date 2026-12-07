@@ -15,6 +15,7 @@
 //       imu                 : Print 5 Hz body-frame gravity, gyro, yaw, tilt for axis check
 //       zero                : Zero current yaw heading
 //       bench <ch> <delta>  : Single-channel offset test (ch=0..4, delta in us)
+//       crouch <delta>      : Timed symmetric four-servo bench test (delta in us)
 //       hang                : Suspended 50 Hz RL closed-loop test (requires CALIBRATION_VERIFIED=1)
 //       walk                : Tethered ground RL test (requires CALIBRATION_VERIFIED=1 & ALLOW_GROUND_WALK=1)
 //       help                : Show command list & interlock state
@@ -24,6 +25,7 @@
 #include <ESP32Servo.h>
 #include <SparkFun_BNO08x_Arduino_Library.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 
@@ -44,6 +46,7 @@ enum class RunMode : uint8_t {
   BENCH = 3,
   HANG_RL = 4,
   WALK_RL = 5,
+  CROUCH_TEST = 6,
 };
 
 struct ImuState {
@@ -92,11 +95,20 @@ RlState g_rl;
 int g_bench_ch = -1;
 float g_bench_delta_us = 0.0f;
 
+constexpr long kCrouchMaxOffsetUs = 40;
+constexpr float kCrouchSlewUs = 1.0f;  // Per 20 ms control tick.
+constexpr uint32_t kCrouchCenterSettleMs = 500;
+constexpr uint32_t kCrouchTravelMs = 1000;
+constexpr uint32_t kCrouchHoldMs = 1000;
+float g_crouch_target_us[kActDim] = {};
+uint32_t g_crouch_start_ms = 0;
+
 // Loop timers & serial buffer
 uint32_t g_last_ctrl_ms = 0;
 uint32_t g_last_log_ms = 0;
 char g_cmd_buf[96];
 size_t g_cmd_len = 0;
+bool g_cmd_overflow = false;
 
 float wrap_pi(float a) {
   while (a > kPi) a -= 2.0f * kPi;
@@ -112,6 +124,7 @@ const char* mode_name(RunMode m) {
     case RunMode::BENCH: return "BENCH";
     case RunMode::HANG_RL: return "HANG_RL";
     case RunMode::WALK_RL: return "WALK_RL";
+    case RunMode::CROUCH_TEST: return "CROUCH";
     default: return "UNKNOWN";
   }
 }
@@ -180,6 +193,60 @@ void enter_off(const char* reason) {
   reset_rl_internal_state();
   detach_servos();
   Serial.printf("[MODE] -> OFF / SERVOS DETACHED (%s)\n", reason);
+}
+
+void start_crouch_test(const char* args) {
+  char* end = nullptr;
+  long offset = std::strtol(args, &end, 10);
+  if (end == args) {
+    Serial.println("[ERR] Usage: crouch <offset_us> (example: crouch 10)");
+    return;
+  }
+  while (*end == ' ' || *end == '\t') ++end;
+  if (*end != '\0' || offset == 0 ||
+      offset < -kCrouchMaxOffsetUs || offset > kCrouchMaxOffsetUs) {
+    Serial.printf("[ERR] crouch expects a nonzero integer from -%ld to +%ld us\n",
+                  kCrouchMaxOffsetUs, kCrouchMaxOffsetUs);
+    return;
+  }
+  if (g_mode != RunMode::OFF && g_mode != RunMode::STOP) {
+    Serial.println("[BLOCKED] Exit the active mode with 'x' before crouch.");
+    return;
+  }
+
+  // Original mechanism: reducing left PWM and increasing right PWM shortens
+  // the legs. These are physical PWM directions, independent of RL dir_sign.
+  constexpr int direction[kActDim] = {-1, -1, 1, 1, 0};
+  for (int i = 0; i < kActDim; ++i) {
+    const ServoChannelCal& cal = kServoCal[i];
+    float target = cal.center_us + direction[i] * static_cast<float>(offset);
+    if (!std::isfinite(target) || target < cal.min_us || target > cal.max_us) {
+      Serial.printf("[BLOCKED] crouch target exceeds the PWM limits for ch %d\n", i);
+      return;
+    }
+    g_crouch_target_us[i] = target;
+  }
+  g_mode = RunMode::CROUCH_TEST;
+  g_crouch_start_ms = millis();
+  Serial.printf("[MODE] -> CROUCH offset=%+ld us; physical targets=[%.0f, %.0f, %.0f, %.0f, %.0f] us\n",
+                offset, g_crouch_target_us[0], g_crouch_target_us[1], g_crouch_target_us[2],
+                g_crouch_target_us[3], g_crouch_target_us[4]);
+}
+
+void step_crouch_test(uint32_t now_ms) {
+  constexpr uint32_t kReturnStartMs = kCrouchCenterSettleMs + kCrouchTravelMs + kCrouchHoldMs;
+  const uint32_t elapsed_ms = now_ms - g_crouch_start_ms;
+  if (elapsed_ms >= kReturnStartMs + kCrouchTravelMs) {
+    enter_off("crouch test finished");
+    return;
+  }
+  if (elapsed_ms >= kCrouchCenterSettleMs && elapsed_ms < kReturnStartMs) {
+    write_hw_pwm_slewed(g_crouch_target_us, kCrouchSlewUs);
+    return;
+  }
+  float neutral[kActDim];
+  for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
+  write_hw_pwm_slewed(neutral, kCrouchSlewUs);
 }
 
 bool enable_imu_reports() {
@@ -427,6 +494,7 @@ void print_help() {
   Serial.println("  imu                 -> Stream 5 Hz IMU body-frame check");
   Serial.println("  zero                -> Zero yaw heading");
   Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
+  Serial.println("  crouch <offset_us>  -> Synchronized leg test, max 40 us; returns and detaches");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  help                -> Print this menu");
@@ -445,12 +513,20 @@ void handle_command(const char* raw_line) {
   while (*raw_line == ' ' || *raw_line == '\t') ++raw_line;
   if (*raw_line == '\0') return;
 
-  if (strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0) {
+  const bool stop = strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0;
+  if (g_mode == RunMode::CROUCH_TEST && stop) {
+    enter_off("crouch test aborted");
+  } else if (stop) {
     enter_stop("user command");
   } else if (strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0) {
     enter_off("user command");
   } else if (strcasecmp(raw_line, "help") == 0 || strcmp(raw_line, "?") == 0) {
     print_help();
+  } else if (g_mode == RunMode::CROUCH_TEST) {
+    Serial.println("[BLOCKED] crouch test active. Send 'x' or 's' to detach.");
+  } else if (strncasecmp(raw_line, "crouch", 6) == 0 &&
+             (raw_line[6] == '\0' || raw_line[6] == ' ' || raw_line[6] == '\t')) {
+    start_crouch_test(raw_line + 6);
   } else if (strcasecmp(raw_line, "zero") == 0) {
     g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
     g_imu.yaw_rel_rad = 0.0f;
@@ -524,13 +600,18 @@ void poll_serial() {
       continue;
     }
     if (c == '\r' || c == '\n') {
-      if (g_cmd_len > 0) {
+      if (g_cmd_overflow) {
+        Serial.println("[ERR] Serial command too long; discarded.");
+      } else if (g_cmd_len > 0) {
         g_cmd_buf[g_cmd_len] = '\0';
         handle_command(g_cmd_buf);
-        g_cmd_len = 0;
       }
+      g_cmd_len = 0;
+      g_cmd_overflow = false;
     } else if (g_cmd_len + 1 < sizeof(g_cmd_buf)) {
       g_cmd_buf[g_cmd_len++] = c;
+    } else {
+      g_cmd_overflow = true;
     }
   }
 }
@@ -621,6 +702,10 @@ void loop() {
       write_hw_pwm_slewed(target, 5.0f);
       break;
     }
+
+    case RunMode::CROUCH_TEST:
+      step_crouch_test(millis());
+      break;
 
     case RunMode::HANG_RL:
       step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false);
