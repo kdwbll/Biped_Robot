@@ -34,6 +34,7 @@
 
 #include "robot_calibration.h"
 #include "mlp_policy.h"
+#include "phone_ble.h"
 
 using namespace biped_rl;
 
@@ -231,7 +232,16 @@ void enter_stop(const char* reason) {
   Serial.printf("[MODE] -> STOP (%s)\n", reason);
 }
 
+bool g_phone_owns_panel = false;
+enum class PhoneNotice : uint8_t { NONE, BLOCKED, TILT, LINK_OR_IMU };
+PhoneNotice g_phone_notice = PhoneNotice::NONE;
+
 void enter_off(const char* reason) {
+  if (g_phone_owns_panel) {
+    if (strstr(reason, "tilt limit")) g_phone_notice = PhoneNotice::TILT;
+    else if (strstr(reason, "IMU") || strstr(reason, "heartbeat")) g_phone_notice = PhoneNotice::LINK_OR_IMU;
+    g_phone_owns_panel = false;
+  }
   g_mode = RunMode::OFF;
   g_bench_ch = -1;
   g_bench_delta_us = 0.0f;
@@ -842,6 +852,7 @@ void print_help() {
   Serial.println("  hang-test CONFIRMED -> 3 s limited RL test; mechanically suspend first");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
+  Serial.println("  ble-pin             -> Show local Android pairing code");
   Serial.println("  help                -> Print this menu");
   Serial.println("Channel mapping (RL order):");
   for (int i = 0; i < kActDim; ++i) {
@@ -859,6 +870,16 @@ void handle_command(const char* raw_line) {
   if (*raw_line == '\0') return;
 
   const bool stop = strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0;
+  const bool off = strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0;
+  if (strcmp(raw_line, "ble-pin") == 0) {
+    phone_ble::print_pairing_code();
+    return;
+  }
+  if (g_phone_owns_panel) {
+    if (stop || off) enter_off("USB stop");
+    else Serial.println("[BLOCKED] Bluetooth owns the panel; send x to detach");
+    return;
+  }
   if (g_mode == RunMode::HANG_TEST) {
     if (stop || strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0)
       enter_off("suspended policy test aborted");
@@ -998,9 +1019,74 @@ void poll_serial() {
   }
 }
 
+void poll_phone() {
+  static uint32_t last_link = 0;
+  const uint32_t link = phone_ble::link_id();
+  if (link != last_link) {
+    if (g_phone_owns_panel) enter_off("Bluetooth link changed");
+    last_link = link;
+    g_phone_notice = PhoneNotice::NONE;
+  }
+
+  phone_ble::Command command;
+  for (int count = 0; count < 4 && phone_ble::receive(command); ++count) {
+    if (!(link & 1u) || command.link != link || phone_ble::link_id() != link) continue;
+    if (command.opcode == 'A' && g_mode == RunMode::OFF) {
+      handle_panel("open");
+      g_phone_notice = PhoneNotice::NONE;
+      g_phone_owns_panel = true;
+    } else if (g_phone_owns_panel) {
+      switch (command.opcode) {
+        case 'P': handle_panel("ping"); break;
+        case 'S': handle_panel("stand"); break;
+        case 'H': handle_panel("finish"); break;
+        case 'X': enter_off("phone stop"); break;
+        case 'W':
+          if (g_mode == RunMode::PANEL && command.value >= kHangTestMaxTiltDeg &&
+              command.value <= kPanelWalkMaxTiltDeg) {
+            char args[12];
+            snprintf(args, sizeof(args), "walk %u", static_cast<unsigned>(command.value));
+            handle_panel(args);
+            if (g_phone_owns_panel)
+              g_phone_notice = g_mode == RunMode::HANG_TEST ? PhoneNotice::NONE : PhoneNotice::BLOCKED;
+          }
+          break;
+      }
+    }
+  }
+}
+
+void log_phone(uint32_t now_ms) {
+  if (!(phone_ble::link_id() & 1u)) return;
+  uint8_t state = g_mode == RunMode::OFF ? 0 : 6;
+  if (g_phone_owns_panel) {
+    if (g_mode == RunMode::HANG_TEST) state = g_hang_test_policy_start_ms == 0 ? 2 : 3;
+    else if (g_panel_frozen) state = 4;
+    else state = g_panel_stance_hold ? 5 : 1;
+  }
+  const bool pose = g_imu.quat_valid && now_ms - g_imu.last_quat_ms <= 250;
+  const bool gyro = g_imu.gyro_valid && now_ms - g_imu.last_gyro_ms <= 250;
+  uint8_t data[20] = {1, state, static_cast<uint8_t>(pose | (gyro << 1)), g_active_servo_mask,
+                      static_cast<uint8_t>(g_phone_notice), static_cast<uint8_t>(g_panel_walk_tilt_deg)};
+  const float angles[] = {
+    atan2f(g_imu.g_body[1], -g_imu.g_body[2]) * kRadToDeg,
+    atan2f(g_imu.g_body[0], hypotf(g_imu.g_body[1], g_imu.g_body[2])) * kRadToDeg,
+    g_imu.yaw_rel_rad * kRadToDeg, g_imu.tilt_deg,
+    g_imu.gyro_body[0] * kRadToDeg, g_imu.gyro_body[1] * kRadToDeg, g_imu.gyro_body[2] * kRadToDeg,
+  };
+  for (int i = 0; i < 7; ++i) {
+    const auto centi = std::isfinite(angles[i]) ? lroundf(clamp_f32(angles[i] * 100, -32768, 32767)) : 0;
+    const uint16_t value = static_cast<uint16_t>(centi);
+    data[6 + 2*i] = value & 0xff;
+    data[7 + 2*i] = value >> 8;
+  }
+  phone_ble::notify(data);
+}
+
 void log_telemetry(uint32_t now_ms) {
   if (now_ms - g_last_log_ms < 200u) return;  // 5 Hz logging
   g_last_log_ms = now_ms;
+  log_phone(now_ms);
 
   if (g_mode == RunMode::PANEL || (g_mode == RunMode::HANG_TEST && g_panel_walk)) {
     const long aq = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
@@ -1057,6 +1143,7 @@ void setup() {
   ESP32PWM::allocateTimer(2);
   ESP32PWM::allocateTimer(3);
   enter_off("startup");
+  phone_ble::begin();
   g_last_ctrl_ms = millis();
   g_last_log_ms = millis();
 
@@ -1066,6 +1153,7 @@ void setup() {
 void loop() {
   uint32_t now_ms = millis();
   poll_serial();
+  poll_phone();
   const uint32_t poll_start_us = micros();
   poll_imu(now_ms);
   const uint32_t poll_us = micros() - poll_start_us;
