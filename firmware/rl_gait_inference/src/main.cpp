@@ -211,9 +211,10 @@ void start_crouch_test(const char* args) {
     return;
   }
 
-  // Original mechanism: reducing left PWM and increasing right PWM shortens
-  // the legs. These are physical PWM directions, independent of RL dir_sign.
-  constexpr int direction[kLegServoCount] = {-1, -1, 1, 1};
+  // The suspended R10 test moved the left knee forward with reduced PWM.
+  // Increased right PWM moved the right knee backward, so reverse that pair.
+  // These bench directions are independent of the policy's dir_sign.
+  constexpr int direction[kLegServoCount] = {-1, -1, -1, -1};
   for (int i = 0; i < kLegServoCount; ++i) {
     const ServoChannelCal& cal = kServoCal[i];
     float target = cal.center_us + direction[i] * static_cast<float>(offset);
