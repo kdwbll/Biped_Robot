@@ -221,6 +221,9 @@ void handle_panel(const char* args) {
     for (int i = 0; i < kActDim; ++i) g_panel_us[i] = kServoCal[i].center_us;
     g_panel_heartbeat_ms = millis();
     g_mode = RunMode::PANEL;
+    Serial.print("[PANEL] LIMITS");
+    for (const auto& cal : kServoCal) Serial.printf(" %.0f %.0f", cal.min_us, cal.max_us);
+    Serial.println();
     Serial.println("[PANEL] READY 1");
     return;
   }
@@ -244,9 +247,7 @@ void handle_panel(const char* args) {
       cursor = end + 1;
       long us = strtol(cursor, &end, 10);
       const ServoChannelCal& cal = kServoCal[ch];
-      float span = ch == 4 ? kBenchMaxHipDeltaUs : kObservationMaxOffsetUs;
-      if (end != cursor && *end == '\0' && us >= cal.center_us - span &&
-          us <= cal.center_us + span && us >= cal.min_us && us <= cal.max_us) {
+      if (end != cursor && *end == '\0' && us >= cal.min_us && us <= cal.max_us) {
         g_panel_us[ch] = static_cast<float>(us);
         g_panel_mask |= 1u << ch;
         return;

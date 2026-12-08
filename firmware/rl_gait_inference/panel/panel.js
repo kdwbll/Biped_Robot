@@ -18,7 +18,7 @@ for (const s of servos) {
   const row = document.createElement("div");
   row.className = "row";
   row.style.setProperty("--tone",s.color);
-  row.innerHTML = '<span class="anchor" id="end'+s.ch+'"></span><div class="rowtitle"><span class="dot">CH'+s.ch+'</span><label for="ch'+s.ch+'">'+s.name+'</label><output id="val'+s.ch+'">1500 <small>µs</small></output></div><input disabled id="ch'+s.ch+'" type="range" min="'+(1500-s.span)+'" max="'+(1500+s.span)+'" value="1500" step="1"><div class="rowmeta"><span>GPIO '+s.pin+'</span><span id="ack'+s.ch+'">未输出</span><span>'+(1500-s.span)+'–'+(1500+s.span)+' µs</span></div>';
+  row.innerHTML = '<span class="anchor" id="end'+s.ch+'"></span><div class="rowtitle"><span class="dot">CH'+s.ch+'</span><label for="ch'+s.ch+'">'+s.name+'</label><output id="val'+s.ch+'">1500 <small>µs</small></output></div><input disabled id="ch'+s.ch+'" type="range" min="'+(1500-s.span)+'" max="'+(1500+s.span)+'" value="1500" step="1"><div class="rowmeta"><span>GPIO '+s.pin+'</span><span id="ack'+s.ch+'">未输出</span><span id="range'+s.ch+'">'+(1500-s.span)+'–'+(1500+s.span)+' µs</span></div>';
   $("channels").append(row);
   const slider = $("ch"+s.ch);
   slider.oninput = () => {
@@ -42,6 +42,14 @@ new ResizeObserver(wires).observe($("work"));
 $("robot").addEventListener("load",wires);
 window.addEventListener("resize",wires);
 
+function setRanges(bounds) {
+  for (const s of servos) {
+    const input = $("ch"+s.ch);
+    input.min = bounds[2*s.ch];
+    input.max = bounds[2*s.ch+1];
+    $("range"+s.ch).textContent = input.min+"–"+input.max+" µs";
+  }
+}
 function controls(on) {
   active = on;
   for (const s of servos) {
@@ -98,6 +106,16 @@ async function disconnect(reason) {
 }
 function handleLine(line) {
   if (closing) return;
+  if (!active && line.startsWith("[PANEL] LIMITS ")) {
+    const bounds = line.slice("[PANEL] LIMITS ".length).trim().split(/\s+/).map(Number);
+    if (bounds.length!==10 || !bounds.every(Number.isInteger) ||
+        !servos.every(({ch}) => bounds[2*ch]>=500 && bounds[2*ch]<1500 &&
+                                 bounds[2*ch+1]>1500 && bounds[2*ch+1]<=2500)) {
+      void disconnect("固件脉宽范围无效"); return;
+    }
+    setRanges(bounds);
+    return;
+  }
   if (line==="[PANEL] READY 1") {
     controls(true); lastFrame=performance.now(); opening=false;
     $("connect").disabled=false; $("connect").textContent="断开串口";
@@ -158,6 +176,13 @@ $("connect").onclick=async()=>{
   try {
     const picked=await navigator.serial.requestPort();
     await picked.open({baudRate:115200,flowControl:"none"});
+    // V1 firmware only sends READY and uses the original observation limits.
+    const fallback = [];
+    for (const s of servos) {
+      fallback[2*s.ch] = 1500-s.span;
+      fallback[2*s.ch+1] = 1500+s.span;
+    }
+    setRanges(fallback);
     port=picked;
     await port.setSignals({dataTerminalReady:false,requestToSend:false});
     writer=port.writable.getWriter();reader=port.readable.getReader();
