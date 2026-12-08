@@ -80,7 +80,7 @@ static constexpr float kImuToBody[3][3] = {
 struct ServoChannelCal {
   const char* name;
   int gpio_pin;       // Physical ESP32 GPIO pin
-  float center_us;    // Pulse width (us) for symmetric straight-standing neutral pose
+  float center_us;    // Physical pulse width (us) for the pre-bent gait reference pose
   float dir_sign;     // +1.0f or -1.0f so +delta_us matches MuJoCo physical direction
   float min_us;       // Hard mechanical lower clamp (us)
   float max_us;       // Hard mechanical upper clamp (us)
@@ -92,10 +92,10 @@ struct ServoChannelCal {
 // opposite to increasing the corresponding simulated servo command.
 static constexpr ServoChannelCal kServoCal[5] = {
     // name        pin  center_us  dir_sign  min_us   max_us   rl_amp_us  rl_slew_us
-    {"L0_upper",   14,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 0: Left upper  (upstream servo3)
-    {"L0_knee",    27,  1500.0f,   -1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 1: Left lower  (upstream servo4)
-    {"L1_upper",   13,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 2: Right upper (upstream servo1)
-    {"L1_knee",    12,  1500.0f,   -1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 3: Right lower (upstream servo2; CHECK GPIO12!)
+    {"L0_upper",   14,  1346.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 0: Left upper  (upstream servo3)
+    {"L0_knee",    27,  1367.0f,   -1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 1: Left lower  (upstream servo4)
+    {"L1_upper",   13,  1669.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 2: Right upper (upstream servo1)
+    {"L1_knee",    12,  1647.0f,   -1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 3: Right lower (upstream servo2; CHECK GPIO12!)
     {"hip_yaw",    26,  1500.0f,   +1.0f,   1420.0f, 1580.0f,   25.0f,    5.0f},  // ch 4: Central hip (upstream servo5)
 };
 
@@ -103,6 +103,8 @@ static constexpr ServoChannelCal kServoCal[5] = {
 // 4. SERVO KINEMATIC MODEL CONSTANTS (must match simulation/theoretical_servo.py)
 //    Used to compute obs[12..16] (internal rate-limited servo target offset in rad)
 // ============================================================================
+// Engage at the known straight setup pulse before slewing to the gait pose.
+static constexpr float kServoAttachUs = 1500.0f;
 static constexpr float kSimCenterUs = 1500.0f;
 static constexpr float kSimSpanUs = 2000.0f;  // 500..2500 us full PWM span
 // Teammate-reported nominal servo travel: 270 deg across 500..2500 us (~7.41 us/deg).

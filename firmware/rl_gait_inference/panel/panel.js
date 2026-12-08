@@ -11,6 +11,7 @@ const servos = [
 let port, reader, writer, active = false, closing = false, opening = false;
 let pumpBusy = false, pumpJob, lastPing = 0, lastFrame = 0, openedAt = 0, helloAt = 0;
 let snapshot = null;
+let stanceCenters = null, pendingStand = false;
 const desired = new Map();
 const encoder = new TextEncoder();
 
@@ -50,17 +51,21 @@ function setRanges(bounds) {
     $("range"+s.ch).textContent = input.min+"–"+input.max+" µs";
   }
 }
+function showTarget(ch, us) {
+  $("ch"+ch).value = us;
+  $("val"+ch).innerHTML = us+' <small>µs</small>';
+}
 function controls(on) {
   active = on;
   for (const s of servos) {
     $("ch"+s.ch).disabled = !on;
     if (!on) {
-      $("ch"+s.ch).value = 1500;
-      $("val"+s.ch).innerHTML = '1500 <small>µs</small>';
+      showTarget(s.ch, stanceCenters?.[s.ch] ?? 1500);
       $("ack"+s.ch).textContent = "未输出";
     }
   }
   $("stop").disabled = !on;
+  $("stand").disabled = !on || stanceCenters===null;
 }
 function instruments() {
   const elapsed = Math.max(0,performance.now()-lastFrame);
@@ -89,6 +94,7 @@ async function disconnect(reason) {
   clearInterval(pumpJob);
   controls(false);
   desired.clear();
+  pendingStand=false;
   snapshot=null;
   instruments();
   $("state").textContent=reason;
@@ -114,6 +120,17 @@ function handleLine(line) {
       void disconnect("固件脉宽范围无效"); return;
     }
     setRanges(bounds);
+    return;
+  }
+  if (!active && line.startsWith("[PANEL] CENTERS ")) {
+    const centers = line.slice("[PANEL] CENTERS ".length).trim().split(/\s+/).map(Number);
+    const valid = centers.length===servos.length && servos.every(({ch}) => {
+      const input = $("ch"+ch);
+      return Number.isInteger(centers[ch]) && centers[ch]>=Number(input.min) && centers[ch]<=Number(input.max);
+    });
+    if (!valid) {void disconnect("固件默认姿势超出脉宽范围");return;}
+    stanceCenters=centers;
+    for (const s of servos) showTarget(s.ch, centers[s.ch]);
     return;
   }
   if (line==="[PANEL] READY 1") {
@@ -161,6 +178,10 @@ async function pump() {
     }
     if(now-lastFrame>1100){void disconnect("遥测超时，已停止发送目标");return;}
     if(now-lastPing>200){lastPing=now;await send("panel ping");}
+    if (pendingStand) {
+      pendingStand=false;
+      await send("panel stand");
+    }
     for(const [ch,us] of desired) {
       if(closing || !active) break;
       desired.delete(ch); await send("panel set "+ch+" "+us);
@@ -183,6 +204,8 @@ $("connect").onclick=async()=>{
       fallback[2*s.ch+1] = 1500+s.span;
     }
     setRanges(fallback);
+    stanceCenters=null;
+    controls(false);
     port=picked;
     await port.setSignals({dataTerminalReady:false,requestToSend:false});
     writer=port.writable.getWriter();reader=port.readable.getReader();
@@ -192,6 +215,12 @@ $("connect").onclick=async()=>{
     openedAt=performance.now();helloAt=-Infinity;lastPing=0;
     pumpJob=setInterval(pump,50);
   } catch(e){await disconnect(e.name==="NotFoundError"?"未选择串口":"无法打开串口，请关闭 VS Code 串口监视器。"+e.message);}
+};
+$("stand").onclick=()=>{
+  if (!active || closing || stanceCenters===null) return;
+  desired.clear();
+  pendingStand=true;
+  for (const s of servos) showTarget(s.ch, stanceCenters[s.ch]);
 };
 $("stop").onclick=()=>disconnect("已请求停止全部输出，串口已断开");
 window.addEventListener("pagehide",()=>{if(port) void disconnect("页面已关闭");});

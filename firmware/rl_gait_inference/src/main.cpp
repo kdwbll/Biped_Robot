@@ -161,7 +161,7 @@ void set_active_servo_mask(uint8_t mask) {
     if (!(attach_mask & (1u << i))) continue;
     g_servos[i].setPeriodHertz(50);
     g_servo_pwm_channels[i] = g_servos[i].attach(kServoCal[i].gpio_pin, 500, 2500);
-    float neutral = clamp_f32(kServoCal[i].center_us, kServoCal[i].min_us, kServoCal[i].max_us);
+    const float neutral = clamp_f32(kServoAttachUs, kServoCal[i].min_us, kServoCal[i].max_us);
     g_rl.hw_pwm_us[i] = neutral;
     g_servos[i].writeMicroseconds(static_cast<int>(lroundf(neutral)));
   }
@@ -245,15 +245,46 @@ uint8_t g_panel_mask = 0;
 float g_panel_us[kActDim] = {};
 uint32_t g_panel_heartbeat_ms = 0;
 constexpr uint32_t kPanelTimeoutMs = 1200;
+constexpr uint32_t kStanceAttachIntervalMs = 1650;
+constexpr float kStanceSlewUs = 2.0f;
+bool g_panel_stance_hold = false;
+uint32_t g_panel_last_attach_ms = 0;
+
+void fill_stance_targets(float targets[kActDim]) {
+  for (int i = 0; i < kActDim; ++i) targets[i] = kServoCal[i].center_us;
+}
+
+bool stance_targets_reached() {
+  if (g_active_servo_mask != kAllServoMask) return false;
+  for (int i = 0; i < kActDim; ++i) {
+    if (g_rl.hw_pwm_us[i] != kServoCal[i].center_us) return false;
+  }
+  return true;
+}
+
+bool stage_stance_outputs(uint32_t now_ms, uint32_t& last_attach_ms) {
+  if (g_active_servo_mask == kAllServoMask)
+    return now_ms - last_attach_ms >= kStanceAttachIntervalMs;
+  if (g_active_servo_mask == 0 || now_ms - last_attach_ms >= kStanceAttachIntervalMs) {
+    const uint8_t mask = static_cast<uint8_t>(g_active_servo_mask | (g_active_servo_mask + 1u));
+    set_active_servo_mask(mask);
+    last_attach_ms = millis();
+  }
+  return false;
+}
 
 void handle_panel(const char* args) {
   if (strcmp(args, "open") == 0 && g_mode == RunMode::OFF) {
     g_panel_mask = 0;
-    for (int i = 0; i < kActDim; ++i) g_panel_us[i] = kServoCal[i].center_us;
+    g_panel_stance_hold = false;
+    fill_stance_targets(g_panel_us);
     g_panel_heartbeat_ms = millis();
     g_mode = RunMode::PANEL;
     Serial.print("[PANEL] LIMITS");
     for (const auto& cal : kServoCal) Serial.printf(" %.0f %.0f", cal.min_us, cal.max_us);
+    Serial.println();
+    Serial.print("[PANEL] CENTERS");
+    for (const auto& cal : kServoCal) Serial.printf(" %.0f", cal.center_us);
     Serial.println();
     Serial.println("[PANEL] READY 1");
     return;
@@ -270,6 +301,13 @@ void handle_panel(const char* args) {
     g_panel_heartbeat_ms = millis();
     return;
   }
+  if (strcmp(args, "stand") == 0) {
+    fill_stance_targets(g_panel_us);
+    g_panel_mask = kAllServoMask;
+    g_panel_stance_hold = true;
+    g_panel_last_attach_ms = millis();
+    return;
+  }
   if (strncmp(args, "set ", 4) == 0) {
     const char* cursor = args + 4;
     char* end = nullptr;
@@ -279,6 +317,8 @@ void handle_panel(const char* args) {
       long us = strtol(cursor, &end, 10);
       const ServoChannelCal& cal = kServoCal[ch];
       if (end != cursor && *end == '\0' && us >= cal.min_us && us <= cal.max_us) {
+        if (g_panel_stance_hold) g_panel_mask = g_active_servo_mask;
+        g_panel_stance_hold = false;
         g_panel_us[ch] = static_cast<float>(us);
         g_panel_mask |= 1u << ch;
         return;
@@ -332,7 +372,7 @@ void start_crouch_test(const char* args) {
   for (int i = 0; i < kLegServoCount; ++i) {
     if (!(mask & (1u << i))) continue;
     const ServoChannelCal& cal = kServoCal[i];
-    float target = cal.center_us + direction[i] * static_cast<float>(offset);
+    float target = kServoAttachUs + direction[i] * static_cast<float>(offset);
     if (!std::isfinite(target) || target < cal.min_us || target > cal.max_us) {
       Serial.printf("[BLOCKED] crouch target exceeds the PWM limits for ch %d\n", i);
       return;
@@ -350,7 +390,7 @@ void start_crouch_test(const char* args) {
                   channel, kServoCal[channel].gpio_pin, g_crouch_target_us[channel]);
     if (observe) {
       Serial.printf("[CROUCH] Holding ch %d at %.0f us for %lu ms before ramp\n",
-                    channel, kServoCal[channel].center_us,
+                    channel, kServoAttachUs,
                     static_cast<unsigned long>(kObservationCenterSettleMs));
     }
   } else {
@@ -387,7 +427,7 @@ void step_crouch_test(uint32_t now_ms) {
     return;
   }
   float neutral[kActDim];
-  for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
+  for (int i = 0; i < kActDim; ++i) neutral[i] = kServoAttachUs;
   write_hw_pwm_slewed(neutral, kCrouchSlewUs, g_crouch_servo_mask);
 }
 
@@ -556,7 +596,8 @@ void initialize_imu() {
   Serial.println("[IMU] unavailable; recheck power and wiring before restarting.");
 }
 
-constexpr uint32_t kHangTestAttachIntervalMs = 1650;
+constexpr uint32_t kHangTestStanceSettleMs = 600;
+constexpr uint32_t kHangTestStanceTimeoutMs = 5500;
 constexpr uint32_t kHangTestRunMs = 3000;
 constexpr uint32_t kHangTestReturnTimeoutMs = 2500;
 constexpr uint32_t kHangTestNeutralHoldMs = 120;
@@ -566,6 +607,8 @@ constexpr float kHangTestReturnSlewUs = 5.0f;
 uint32_t g_hang_test_start_ms = 0;
 uint32_t g_hang_test_last_attach_ms = 0;
 uint32_t g_hang_test_neutral_since_ms = 0;
+uint32_t g_hang_test_stance_since_ms = 0;
+uint32_t g_hang_test_policy_start_ms = 0;
 
 void stop_after_policy_failure(const char* reason) {
   if (g_mode == RunMode::HANG_TEST) enter_off(reason);
@@ -654,35 +697,49 @@ void step_hang_test(uint32_t now_ms) {
                   static_cast<unsigned>(g_imu.ok), g_imu.tilt_deg, pose_age_ms, gyro_age_ms);
     return;
   }
-  const uint32_t since_attach_ms = now_ms - g_hang_test_last_attach_ms;
-  if (g_active_servo_mask != kAllServoMask) {
-    if (g_active_servo_mask != 0 && since_attach_ms < kHangTestAttachIntervalMs) return;
-    // Build the mask in ascending channel order, adding only one servo per stage.
-    const uint8_t next_mask = static_cast<uint8_t>(g_active_servo_mask | (g_active_servo_mask + 1u));
-    set_active_servo_mask(next_mask);
-    g_hang_test_last_attach_ms = millis();
-    Serial.printf("[HANG_TEST_ARM] active_mask=%u\n", static_cast<unsigned>(next_mask));
-    return;
+  if (g_hang_test_policy_start_ms == 0) {
+    const uint8_t previous_mask = g_active_servo_mask;
+    if (!stage_stance_outputs(now_ms, g_hang_test_last_attach_ms)) {
+      if (previous_mask != g_active_servo_mask)
+        Serial.printf("[HANG_TEST_ARM] active_mask=%u\n", static_cast<unsigned>(g_active_servo_mask));
+      return;
+    }
+    if (now_ms - g_hang_test_last_attach_ms >= kStanceAttachIntervalMs + kHangTestStanceTimeoutMs) {
+      enter_off("suspended policy stance timed out");
+      return;
+    }
+    float stance[kActDim];
+    fill_stance_targets(stance);
+    write_hw_pwm_slewed(stance, kStanceSlewUs);
+    if (!stance_targets_reached()) return;
+    if (g_hang_test_stance_since_ms == 0) g_hang_test_stance_since_ms = now_ms;
+    if (now_ms - g_hang_test_stance_since_ms < kHangTestStanceSettleMs) return;
+    g_hang_test_policy_start_ms = now_ms;
   }
-  if (since_attach_ms < kHangTestAttachIntervalMs) return;
-  constexpr uint32_t return_start_ms = kHangTestAttachIntervalMs + kHangTestRunMs;
-  if (since_attach_ms >= return_start_ms) {
-    if (since_attach_ms - return_start_ms >= kHangTestReturnTimeoutMs) {
+
+  const uint32_t run_elapsed_ms = now_ms - g_hang_test_policy_start_ms;
+  if (run_elapsed_ms >= kHangTestRunMs) {
+    if (run_elapsed_ms - kHangTestRunMs >= kHangTestReturnTimeoutMs) {
       enter_off("suspended policy return timed out");
       return;
     }
-    float neutral[kActDim];
-    for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
-    write_hw_pwm_slewed(neutral, kHangTestReturnSlewUs);
-    for (int i = 0; i < kActDim; ++i) {
-      if (g_rl.hw_pwm_us[i] != neutral[i]) return;
-    }
+    float stance[kActDim];
+    fill_stance_targets(stance);
+    write_hw_pwm_slewed(stance, kHangTestReturnSlewUs);
+    if (!stance_targets_reached()) return;
     if (g_hang_test_neutral_since_ms == 0) {
-      g_hang_test_neutral_since_ms = since_attach_ms;
-      Serial.println("[HANG_TEST_NEUTRAL] all targets at neutral");
+      g_hang_test_neutral_since_ms = now_ms;
+      Serial.println("[HANG_TEST_NEUTRAL] all targets at default stance");
     }
-    if (since_attach_ms - g_hang_test_neutral_since_ms >= kHangTestNeutralHoldMs)
-      enter_off("suspended policy test finished");
+    if (now_ms - g_hang_test_neutral_since_ms >= kHangTestNeutralHoldMs) {
+      fill_stance_targets(g_panel_us);
+      g_panel_mask = kAllServoMask;
+      g_panel_stance_hold = true;
+      g_panel_last_attach_ms = now_ms - kStanceAttachIntervalMs;
+      g_panel_heartbeat_ms = millis();
+      g_mode = RunMode::PANEL;
+      Serial.println("[MODE] -> PANEL / STANCE HOLD (suspended policy test finished; panel ping to maintain)");
+    }
     return;
   }
   if (g_rl.step_count == 0) {
@@ -792,6 +849,8 @@ void handle_command(const char* raw_line) {
     g_hang_test_start_ms = now_ms;
     g_hang_test_last_attach_ms = now_ms;
     g_hang_test_neutral_since_ms = 0;
+    g_hang_test_stance_since_ms = 0;
+    g_hang_test_policy_start_ms = 0;
     g_rl.last_policy_step_us = 0;
     g_rl.last_imu_poll_us = 0;
     g_rl.last_infer_us = 0;
@@ -807,6 +866,10 @@ void handle_command(const char* raw_line) {
       Serial.println("[BLOCKED] IMU not ready or timed out. Run `imu` first.");
       return;
     }
+    if (!stance_targets_reached()) {
+      Serial.println("[BLOCKED] Reach the default pre-bent stance with 's' before hang.");
+      return;
+    }
     g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
     reset_rl_internal_state();
     g_mode = RunMode::HANG_RL;
@@ -820,6 +883,10 @@ void handle_command(const char* raw_line) {
 #else
     if (!imu_is_fresh(millis())) {
       Serial.println("[BLOCKED] IMU not ready or timed out.");
+      return;
+    }
+    if (!stance_targets_reached()) {
+      Serial.println("[BLOCKED] Reach the default pre-bent stance with 's' before walk.");
       return;
     }
     if (g_imu.tilt_deg > 10.0f) {
@@ -975,10 +1042,16 @@ void loop() {
     }
 
     case RunMode::PANEL:
-      if (millis() - g_panel_heartbeat_ms >= kPanelTimeoutMs)
+      if (now_ms - g_panel_heartbeat_ms >= kPanelTimeoutMs) {
         enter_off("panel heartbeat expired");
-      else
+      } else if (g_panel_stance_hold) {
+        if (!imu_is_fresh(now_ms) || g_imu.tilt_deg > kHangTestMaxTiltDeg)
+          enter_off("default stance stopped by IMU");
+        else if (stage_stance_outputs(now_ms, g_panel_last_attach_ms))
+          write_hw_pwm_slewed(g_panel_us, kStanceSlewUs, g_panel_mask);
+      } else {
         write_hw_pwm_slewed(g_panel_us, 2.0f, g_panel_mask);
+      }
       break;
 
     case RunMode::CROUCH_TEST:
