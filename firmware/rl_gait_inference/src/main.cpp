@@ -772,11 +772,7 @@ void step_hang_test(uint32_t now_ms) {
   }
 
   const uint32_t run_elapsed_ms = now_ms - g_hang_test_policy_start_ms;
-  if (run_elapsed_ms >= kHangTestRunMs) {
-    if (g_panel_walk) {
-      freeze_panel_walk();
-      return;
-    }
+  if (!g_panel_walk && run_elapsed_ms >= kHangTestRunMs) {
     if (run_elapsed_ms - kHangTestRunMs >= kHangTestReturnTimeoutMs) {
       enter_off("suspended policy return timed out");
       return;
