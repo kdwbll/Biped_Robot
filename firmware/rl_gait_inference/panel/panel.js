@@ -12,7 +12,8 @@ let port, reader, writer, active = false, closing = false, opening = false;
 let pumpBusy = false, pumpJob, lastPing = 0, lastFrame = 0, openedAt = 0, helloAt = 0;
 let snapshot = null;
 let stanceCenters = null, pendingCommand = null;
-let walkAvailable = false, walkState = "idle";
+let walkAvailable = false, walkState = "idle", tiltConfigurable = false;
+const tiltInput = $("tilt-limit");
 const walking = () => ["arming","running","ending"].includes(walkState);
 const desired = new Map();
 const encoder = new TextEncoder();
@@ -69,7 +70,8 @@ function controls(on) {
   }
   $("stop").disabled = !on;
   $("stand").disabled = !on || stanceCenters===null || walking();
-  $("walk").disabled = !on || !walkAvailable || walking();
+  tiltInput.disabled = !on || !tiltConfigurable || walking();
+  $("walk").disabled = !on || !walkAvailable || walking() || (tiltConfigurable && !tiltInput.checkValidity());
   $("finish").disabled = !on || !walkAvailable || !walking() || walkState==="ending";
 }
 function setWalkState(state,message) {
@@ -148,6 +150,15 @@ function handleLine(line) {
     walkAvailable=true;
     return;
   }
+  const tiltRange = !active && line.match(/^\[PANEL\] WALK TILT RANGE (\d+) (\d+)$/);
+  if (tiltRange) {
+    const [,min,max] = tiltRange;
+    tiltInput.min=min;
+    tiltInput.max=max;
+    tiltInput.value=min;
+    tiltConfigurable=true;
+    return;
+  }
   if (line==="[PANEL] READY 1") {
     controls(true); lastFrame=performance.now(); opening=false;
     $("connect").disabled=false; $("connect").textContent="断开串口";
@@ -155,12 +166,13 @@ function handleLine(line) {
     return;
   }
   if (active && (line.startsWith("[MODE] -> OFF") || line==="[PANEL] CLOSED" || line==="[PANEL] INVALID")) {
-    void disconnect("固件已结束面板控制，重新连接可继续"); return;
+    void disconnect(line.includes("tilt limit") ? "超过倾角保护阈值，已撤销 PWM" : "固件已结束面板控制，重新连接可继续"); return;
   }
   if (active && line.startsWith("[PANEL] WALK ")) {
     if (line==="[PANEL] WALK ARM" && walkState!=="ending") setWalkState("arming","正在进入预弯姿势");
     if (line==="[PANEL] WALK RUN" && walkState!=="ending") setWalkState("running","正在运行悬空步态");
     if (line==="[PANEL] WALK HOLD") setWalkState("held","步态已结束 · 保持当前姿势");
+    if (line==="[PANEL] WALK TILT INVALID") setWalkState("idle","固件拒绝了倾角阈值，请输入 15°–60° 的整数");
     if (line==="[PANEL] WALK BLOCKED") setWalkState("idle","步态未启动 · 确认机身直立且 IMU 数据正常");
     return;
   }
@@ -232,6 +244,8 @@ $("connect").onclick=async()=>{
     setRanges(fallback);
     stanceCenters=null;
     walkAvailable=false;
+    tiltConfigurable=false;
+    tiltInput.value=15;
     walkState="idle";
     controls(false);
     port=picked;
@@ -251,15 +265,16 @@ $("stand").onclick=()=>{
   pendingCommand="panel stand";
   for (const s of servos) showTarget(s.ch, stanceCenters[s.ch]);
 };
+tiltInput.oninput=()=>controls(active);
 $("walk").onclick=()=>{
-  if (!active || closing || !walkAvailable || walking()) return;
+  if (!active || closing || $("walk").disabled) return;
   desired.clear();
-  pendingCommand="panel walk";
+  pendingCommand=tiltConfigurable ? "panel walk "+tiltInput.valueAsNumber : "panel walk";
   setWalkState("arming","正在进入预弯姿势");
 };
 $("finish").onclick=()=>{
   if (!active || closing || !walking() || walkState==="ending") return;
-  if (pendingCommand==="panel walk") {
+  if (pendingCommand?.startsWith("panel walk")) {
     pendingCommand=null;
     setWalkState("idle","已取消步态启动");
     return;

@@ -245,6 +245,9 @@ uint8_t g_panel_mask = 0;
 float g_panel_us[kActDim] = {};
 uint32_t g_panel_heartbeat_ms = 0;
 constexpr uint32_t kPanelTimeoutMs = 1200;
+constexpr int kHangTestMaxTiltDeg = 15;
+constexpr int kPanelWalkMaxTiltDeg = 60;
+int g_panel_walk_tilt_deg = kHangTestMaxTiltDeg;
 constexpr uint32_t kStanceAttachIntervalMs = 1650;
 constexpr float kStanceSlewUs = 2.0f;
 bool g_panel_stance_hold = false;
@@ -302,6 +305,7 @@ void handle_panel(const char* args) {
     for (const auto& cal : kServoCal) Serial.printf(" %.0f", cal.center_us);
     Serial.println();
     Serial.println("[PANEL] WALK AVAILABLE");
+    Serial.printf("[PANEL] WALK TILT RANGE %d %d\n", kHangTestMaxTiltDeg, kPanelWalkMaxTiltDeg);
     Serial.println("[PANEL] READY 1");
     return;
   }
@@ -322,9 +326,24 @@ void handle_panel(const char* args) {
     if (strcmp(args, "finish") == 0) freeze_panel_walk();
     return;
   }
-  if (strcmp(args, "walk") == 0) {
-    if (start_hang_test(millis(), true)) Serial.println("[PANEL] WALK ARM");
-    else Serial.println("[PANEL] WALK BLOCKED");
+  if (strcmp(args, "walk") == 0 || strncmp(args, "walk ", 5) == 0) {
+    long tilt_deg = kHangTestMaxTiltDeg;
+    if (args[4] == ' ') {
+      const char* value = args + 5;
+      char* end = nullptr;
+      tilt_deg = strtol(value, &end, 10);
+      if (end == value || *end != '\0' ||
+          tilt_deg < kHangTestMaxTiltDeg || tilt_deg > kPanelWalkMaxTiltDeg) {
+        Serial.println("[PANEL] WALK TILT INVALID");
+        return;
+      }
+    }
+    if (start_hang_test(millis(), true)) {
+      g_panel_walk_tilt_deg = static_cast<int>(tilt_deg);
+      Serial.println("[PANEL] WALK ARM");
+    } else {
+      Serial.println("[PANEL] WALK BLOCKED");
+    }
     return;
   }
   if (strcmp(args, "finish") == 0 && g_panel_frozen) {
@@ -634,7 +653,6 @@ constexpr uint32_t kHangTestRunMs = 3000;
 constexpr uint32_t kHangTestReturnTimeoutMs = 2500;
 constexpr uint32_t kHangTestNeutralHoldMs = 120;
 constexpr float kHangTestStartTiltDeg = 10.0f;
-constexpr float kHangTestMaxTiltDeg = 15.0f;
 constexpr float kHangTestReturnSlewUs = 5.0f;
 uint32_t g_hang_test_start_ms = 0;
 uint32_t g_hang_test_last_attach_ms = 0;
@@ -740,15 +758,16 @@ void step_hang_test(uint32_t now_ms) {
   }
   const uint32_t elapsed_ms = now_ms - g_hang_test_start_ms;
   const bool imu_fresh = imu_is_fresh(now_ms);
-  if (!imu_fresh || g_imu.tilt_deg > kHangTestMaxTiltDeg) {
+  const int tilt_limit_deg = g_panel_walk ? g_panel_walk_tilt_deg : kHangTestMaxTiltDeg;
+  if (!imu_fresh || g_imu.tilt_deg > tilt_limit_deg) {
     const long pose_age_ms = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
     const long gyro_age_ms = g_imu.gyro_valid ? static_cast<long>(now_ms - g_imu.last_gyro_ms) : -1;
     const unsigned long steps = static_cast<unsigned long>(g_rl.step_count);
     const unsigned mask = g_active_servo_mask;
     enter_off(imu_fresh ? "suspended policy test tilt limit" : "suspended policy test IMU invalid or stale");
-    Serial.printf("[HANG_TEST_ABORT] elapsed=%lu ms step=%lu active_mask=%u imu_online=%u tilt=%.2f deg pose_age=%ld ms gyro_age=%ld ms\n",
+    Serial.printf("[HANG_TEST_ABORT] elapsed=%lu ms step=%lu active_mask=%u imu_online=%u tilt=%.2f deg pose_age=%ld ms gyro_age=%ld ms limit=%d deg\n",
                   static_cast<unsigned long>(elapsed_ms), steps, mask,
-                  static_cast<unsigned>(g_imu.ok), g_imu.tilt_deg, pose_age_ms, gyro_age_ms);
+                  static_cast<unsigned>(g_imu.ok), g_imu.tilt_deg, pose_age_ms, gyro_age_ms, tilt_limit_deg);
     return;
   }
   if (g_hang_test_policy_start_ms == 0) {
@@ -1090,8 +1109,8 @@ void loop() {
       if (now_ms - g_panel_heartbeat_ms >= kPanelTimeoutMs) {
         enter_off("panel heartbeat expired");
       } else if (g_panel_frozen) {
-        if (!imu_is_fresh(now_ms) || g_imu.tilt_deg > kHangTestMaxTiltDeg)
-          enter_off("held walk pose stopped by IMU");
+        if (!imu_is_fresh(now_ms)) enter_off("held walk pose IMU invalid or stale");
+        else if (g_imu.tilt_deg > g_panel_walk_tilt_deg) enter_off("held walk pose tilt limit");
         // Keep LEDC driving the last values without sending new targets.
       } else if (g_panel_stance_hold) {
         if (!imu_is_fresh(now_ms) || g_imu.tilt_deg > kHangTestMaxTiltDeg)
