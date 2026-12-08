@@ -47,6 +47,7 @@ enum class RunMode : uint8_t {
   HANG_RL = 4,
   WALK_RL = 5,
   CROUCH_TEST = 6,
+  PANEL = 7,
 };
 
 struct ImuState {
@@ -58,7 +59,6 @@ struct ImuState {
 
   // Raw sensor-frame readings
   float qw = 1.0f, qx = 0.0f, qy = 0.0f, qz = 0.0f;
-  float gyro_imu[3] = {0.0f, 0.0f, 0.0f};
 
   // Transformed body-frame quantities matching MuJoCo biped_gait_env.py
   float g_body[3] = {0.0f, 0.0f, -1.0f};
@@ -137,6 +137,7 @@ const char* mode_name(RunMode m) {
     case RunMode::HANG_RL: return "HANG_RL";
     case RunMode::WALK_RL: return "WALK_RL";
     case RunMode::CROUCH_TEST: return "CROUCH";
+    case RunMode::PANEL: return "PANEL";
     default: return "UNKNOWN";
   }
 }
@@ -205,6 +206,54 @@ void enter_off(const char* reason) {
   reset_rl_internal_state();
   set_active_servo_mask(0);
   Serial.printf("[MODE] -> OFF / SERVOS DETACHED (%s)\n", reason);
+}
+
+// Absolute hardware pulse requests for the interactive, suspended bench panel.
+uint8_t g_panel_mask = 0;
+float g_panel_us[kActDim] = {};
+uint32_t g_panel_heartbeat_ms = 0;
+constexpr uint32_t kPanelTimeoutMs = 1200;
+
+void handle_panel(const char* args) {
+  if (strcmp(args, "open") == 0 && g_mode == RunMode::OFF) {
+    g_panel_mask = 0;
+    for (int i = 0; i < kActDim; ++i) g_panel_us[i] = kServoCal[i].center_us;
+    g_panel_heartbeat_ms = millis();
+    g_mode = RunMode::PANEL;
+    Serial.print("[PANEL] LIMITS");
+    for (const auto& cal : kServoCal) Serial.printf(" %.0f %.0f", cal.min_us, cal.max_us);
+    Serial.println();
+    Serial.println("[PANEL] READY 1");
+    return;
+  }
+  if (g_mode != RunMode::PANEL) {
+    Serial.println("[PANEL] CLOSED");
+    return;
+  }
+  if (millis() - g_panel_heartbeat_ms >= kPanelTimeoutMs) {
+    enter_off("panel heartbeat expired");
+    return;
+  }
+  if (strcmp(args, "ping") == 0) {
+    g_panel_heartbeat_ms = millis();
+    return;
+  }
+  if (strncmp(args, "set ", 4) == 0) {
+    const char* cursor = args + 4;
+    char* end = nullptr;
+    long ch = strtol(cursor, &end, 10);
+    if (end != cursor && *end == ' ' && ch >= 0 && ch < kActDim) {
+      cursor = end + 1;
+      long us = strtol(cursor, &end, 10);
+      const ServoChannelCal& cal = kServoCal[ch];
+      if (end != cursor && *end == '\0' && us >= cal.min_us && us <= cal.max_us) {
+        g_panel_us[ch] = static_cast<float>(us);
+        g_panel_mask |= 1u << ch;
+        return;
+      }
+    }
+  }
+  Serial.println("[PANEL] INVALID");
 }
 
 void start_crouch_test(const char* args) {
@@ -359,13 +408,43 @@ void update_imu_body_frame() {
   g_imu.yaw_abs_rad = atan2f(r_wb[1][0], r_wb[0][0]);
   g_imu.yaw_rel_rad = wrap_pi(g_imu.yaw_abs_rad - g_imu.yaw_zero_rad);
   g_imu.tilt_deg = acosf(clamp_f32(-g_imu.g_body[2], -1.0f, 1.0f)) * kRadToDeg;
+}
 
-  // Body angular velocity: omega_body = M * omega_imu
-  for (int r = 0; r < 3; ++r) {
-    g_imu.gyro_body[r] = kImuToBody[r][0] * g_imu.gyro_imu[0] +
-                         kImuToBody[r][1] * g_imu.gyro_imu[1] +
-                         kImuToBody[r][2] * g_imu.gyro_imu[2];
+// sh2_service can deliver several reports per packet. Process each callback so
+// a rotation vector cannot overwrite a gyro report from the same read.
+void receive_imu_report(void*, sh2_SensorEvent_t* event) {
+#if USE_GAME_ROTATION_VECTOR
+  constexpr auto rotation_id = SH2_GAME_ROTATION_VECTOR;
+#else
+  constexpr auto rotation_id = SH2_ROTATION_VECTOR;
+#endif
+  if (event->reportId != rotation_id && event->reportId != SH2_GYROSCOPE_CALIBRATED) return;
+
+  sh2_SensorValue_t value{};
+  if (sh2_decodeSensorEvent(&value, event) != SH2_OK) return;
+  if (event->reportId == SH2_GYROSCOPE_CALIBRATED) {
+    const auto& gyro = value.un.gyroscope;
+    for (int r = 0; r < 3; ++r) {
+      g_imu.gyro_body[r] = kImuToBody[r][0] * gyro.x +
+                           kImuToBody[r][1] * gyro.y +
+                           kImuToBody[r][2] * gyro.z;
+    }
+    g_imu.gyro_valid = true;
+    g_imu.last_gyro_ms = millis();
+    return;
   }
+
+#if USE_GAME_ROTATION_VECTOR
+  const auto& quat = value.un.gameRotationVector;
+#else
+  const auto& quat = value.un.rotationVector;
+#endif
+  g_imu.qx = quat.i;
+  g_imu.qy = quat.j;
+  g_imu.qz = quat.k;
+  g_imu.qw = quat.real;
+  g_imu.quat_valid = true;
+  g_imu.last_quat_ms = millis();
 }
 
 void poll_imu(uint32_t now_ms) {
@@ -375,6 +454,7 @@ void poll_imu(uint32_t now_ms) {
   if (!g_imu.ok || now_ms - last_poll_ms < kImuPollIntervalMs) return;
   last_poll_ms = now_ms;
 
+  sh2_service();
   if (g_imu_dev.wasReset()) {
     g_imu.quat_valid = false;
     g_imu.gyro_valid = false;
@@ -382,40 +462,7 @@ void poll_imu(uint32_t now_ms) {
     g_imu.ok = enable_imu_reports();
     return;
   }
-
-  if (g_imu_dev.getSensorEvent()) {
-    uint8_t id = g_imu_dev.getSensorEventID();
-#if USE_GAME_ROTATION_VECTOR
-    if (id == SENSOR_REPORTID_GAME_ROTATION_VECTOR) {
-      g_imu.qx = g_imu_dev.getGameQuatI();
-      g_imu.qy = g_imu_dev.getGameQuatJ();
-      g_imu.qz = g_imu_dev.getGameQuatK();
-      g_imu.qw = g_imu_dev.getGameQuatReal();
-      g_imu.quat_valid = true;
-      g_imu.last_quat_ms = now_ms;
-    }
-#else
-    if (id == SENSOR_REPORTID_ROTATION_VECTOR) {
-      g_imu.qx = g_imu_dev.getQuatI();
-      g_imu.qy = g_imu_dev.getQuatJ();
-      g_imu.qz = g_imu_dev.getQuatK();
-      g_imu.qw = g_imu_dev.getQuatReal();
-      g_imu.quat_valid = true;
-      g_imu.last_quat_ms = now_ms;
-    }
-#endif
-    else if (id == SENSOR_REPORTID_GYROSCOPE_CALIBRATED) {
-      g_imu.gyro_imu[0] = g_imu_dev.getGyroX();
-      g_imu.gyro_imu[1] = g_imu_dev.getGyroY();
-      g_imu.gyro_imu[2] = g_imu_dev.getGyroZ();
-      g_imu.gyro_valid = true;
-      g_imu.last_gyro_ms = now_ms;
-    }
-  }
-
-  if (g_imu.quat_valid) {
-    update_imu_body_frame();
-  }
+  if (g_imu.quat_valid) update_imu_body_frame();
 }
 
 bool imu_is_fresh(uint32_t now_ms) {
@@ -454,6 +501,10 @@ void initialize_imu() {
 
     // An initial reset is expected. A later reset must invalidate old samples.
     g_imu_dev.wasReset();
+    if (sh2_setSensorCallback(receive_imu_report, nullptr) != SH2_OK) {
+      Serial.printf("[IMU] init attempt %d: could not register report callback\n", attempt);
+      continue;
+    }
     g_imu.ok = enable_imu_reports();
     const uint32_t start_ms = millis();
     while (g_imu.ok && millis() - start_ms < kFirstSampleTimeoutMs) {
@@ -575,6 +626,17 @@ void handle_command(const char* raw_line) {
   if (*raw_line == '\0') return;
 
   const bool stop = strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0;
+  if (strncmp(raw_line, "panel ", 6) == 0) {
+    handle_panel(raw_line + 6);
+    return;
+  }
+  if (g_mode == RunMode::PANEL) {
+    if (strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0 || stop)
+      enter_off("panel stopped");
+    else
+      Serial.println("[PANEL] INVALID");
+    return;
+  }
   if (g_mode == RunMode::CROUCH_TEST && stop) {
     enter_off("crouch test aborted");
   } else if (stop) {
@@ -681,6 +743,16 @@ void log_telemetry(uint32_t now_ms) {
   if (now_ms - g_last_log_ms < 200u) return;  // 5 Hz logging
   g_last_log_ms = now_ms;
 
+  if (g_mode == RunMode::PANEL) {
+    const long aq = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
+    const long ag = g_imu.gyro_valid ? static_cast<long>(now_ms - g_imu.last_gyro_ms) : -1;
+    Serial.printf("[PANEL] DATA %u %.0f %.0f %.0f %.0f %.0f %ld %ld %.5f %.5f %.5f %.2f %.2f %.3f %.3f %.3f\n",
+                  g_active_servo_mask, g_rl.hw_pwm_us[0], g_rl.hw_pwm_us[1], g_rl.hw_pwm_us[2],
+                  g_rl.hw_pwm_us[3], g_rl.hw_pwm_us[4], aq, ag, g_imu.g_body[0], g_imu.g_body[1],
+                  g_imu.g_body[2], g_imu.yaw_rel_rad * kRadToDeg, g_imu.tilt_deg,
+                  g_imu.gyro_body[0], g_imu.gyro_body[1], g_imu.gyro_body[2]);
+    return;
+  }
   if (g_mode == RunMode::IMU_TEST) {
     uint32_t age_q = g_imu.quat_valid ? (now_ms - g_imu.last_quat_ms) : 9999u;
     uint32_t age_g = g_imu.gyro_valid ? (now_ms - g_imu.last_gyro_ms) : 9999u;
@@ -729,6 +801,7 @@ void loop() {
   uint32_t now_ms = millis();
   poll_serial();
   poll_imu(now_ms);
+  now_ms = millis();
 
   if (now_ms - g_last_ctrl_ms < kControlPeriodMs) {
     return;
@@ -763,6 +836,13 @@ void loop() {
       write_hw_pwm_slewed(target, 5.0f);
       break;
     }
+
+    case RunMode::PANEL:
+      if (millis() - g_panel_heartbeat_ms >= kPanelTimeoutMs)
+        enter_off("panel heartbeat expired");
+      else
+        write_hw_pwm_slewed(g_panel_us, 2.0f, g_panel_mask);
+      break;
 
     case RunMode::CROUCH_TEST:
       step_crouch_test(millis());
