@@ -11,6 +11,10 @@ const servos = [
 let port, reader, writer, active = false, closing = false, opening = false;
 let pumpBusy = false, pumpJob, lastPing = 0, lastFrame = 0, openedAt = 0, helloAt = 0;
 let snapshot = null;
+let stanceCenters = null, pendingCommand = null;
+let walkAvailable = false, walkState = "idle", tiltConfigurable = false;
+const tiltInput = $("tilt-limit");
+const walking = () => ["arming","running","ending"].includes(walkState);
 const desired = new Map();
 const encoder = new TextEncoder();
 
@@ -22,7 +26,8 @@ for (const s of servos) {
   $("channels").append(row);
   const slider = $("ch"+s.ch);
   slider.oninput = () => {
-    if (!active || closing) return;
+    if (!active || closing || walking()) return;
+    if (walkState==="held") setWalkState("idle","已连接 · 手动调节脉宽");
     desired.set(s.ch,Number(slider.value));
     $("val"+s.ch).innerHTML = slider.value+' <small>µs</small>';
   };
@@ -50,17 +55,29 @@ function setRanges(bounds) {
     $("range"+s.ch).textContent = input.min+"–"+input.max+" µs";
   }
 }
+function showTarget(ch, us) {
+  $("ch"+ch).value = us;
+  $("val"+ch).innerHTML = us+' <small>µs</small>';
+}
 function controls(on) {
   active = on;
   for (const s of servos) {
-    $("ch"+s.ch).disabled = !on;
+    $("ch"+s.ch).disabled = !on || walking();
     if (!on) {
-      $("ch"+s.ch).value = 1500;
-      $("val"+s.ch).innerHTML = '1500 <small>µs</small>';
+      showTarget(s.ch, stanceCenters?.[s.ch] ?? 1500);
       $("ack"+s.ch).textContent = "未输出";
     }
   }
   $("stop").disabled = !on;
+  $("stand").disabled = !on || stanceCenters===null || walking();
+  tiltInput.disabled = !on || !tiltConfigurable || walking();
+  $("walk").disabled = !on || !walkAvailable || walking() || (tiltConfigurable && !tiltInput.checkValidity());
+  $("finish").disabled = !on || !walkAvailable || !walking() || walkState==="ending";
+}
+function setWalkState(state,message) {
+  walkState=state;
+  controls(active);
+  $("state").textContent=message;
 }
 function instruments() {
   const elapsed = Math.max(0,performance.now()-lastFrame);
@@ -89,6 +106,8 @@ async function disconnect(reason) {
   clearInterval(pumpJob);
   controls(false);
   desired.clear();
+  pendingCommand=null;
+  walkState="idle";
   snapshot=null;
   instruments();
   $("state").textContent=reason;
@@ -116,6 +135,30 @@ function handleLine(line) {
     setRanges(bounds);
     return;
   }
+  if (!active && line.startsWith("[PANEL] CENTERS ")) {
+    const centers = line.slice("[PANEL] CENTERS ".length).trim().split(/\s+/).map(Number);
+    const valid = centers.length===servos.length && servos.every(({ch}) => {
+      const input = $("ch"+ch);
+      return Number.isInteger(centers[ch]) && centers[ch]>=Number(input.min) && centers[ch]<=Number(input.max);
+    });
+    if (!valid) {void disconnect("固件默认姿势超出脉宽范围");return;}
+    stanceCenters=centers;
+    for (const s of servos) showTarget(s.ch, centers[s.ch]);
+    return;
+  }
+  if (!active && line==="[PANEL] WALK AVAILABLE") {
+    walkAvailable=true;
+    return;
+  }
+  const tiltRange = !active && line.match(/^\[PANEL\] WALK TILT RANGE (\d+) (\d+)$/);
+  if (tiltRange) {
+    const [,min,max] = tiltRange;
+    tiltInput.min=min;
+    tiltInput.max=max;
+    tiltInput.value=min;
+    tiltConfigurable=true;
+    return;
+  }
   if (line==="[PANEL] READY 1") {
     controls(true); lastFrame=performance.now(); opening=false;
     $("connect").disabled=false; $("connect").textContent="断开串口";
@@ -123,14 +166,25 @@ function handleLine(line) {
     return;
   }
   if (active && (line.startsWith("[MODE] -> OFF") || line==="[PANEL] CLOSED" || line==="[PANEL] INVALID")) {
-    void disconnect("固件已结束面板控制，重新连接可继续"); return;
+    void disconnect(line.includes("tilt limit") ? "超过倾角保护阈值，已撤销 PWM" : "固件已结束面板控制，重新连接可继续"); return;
+  }
+  if (active && line.startsWith("[PANEL] WALK ")) {
+    if (line==="[PANEL] WALK ARM" && walkState!=="ending") setWalkState("arming","正在进入预弯姿势");
+    if (line==="[PANEL] WALK RUN" && walkState!=="ending") setWalkState("running","正在运行悬空步态");
+    if (line==="[PANEL] WALK HOLD") setWalkState("held","步态已结束 · 保持当前姿势");
+    if (line==="[PANEL] WALK TILT INVALID") setWalkState("idle","固件拒绝了倾角阈值，请输入 15°–60° 的整数");
+    if (line==="[PANEL] WALK BLOCKED") setWalkState("idle","步态未启动 · 确认机身直立且 IMU 数据正常");
+    return;
   }
   if (!active || !line.startsWith("[PANEL] DATA ")) return;
   const d=line.slice(13).trim().split(/\s+/).map(Number);
   if (d.length!==16 || !d.every(Number.isFinite)) return;
   snapshot=d; lastFrame=performance.now();
-  for (const s of servos)
-    $("ack"+s.ch).textContent=(d[0]&(1<<s.ch))?"固件指令 "+d[1+s.ch]+" µs":"未输出";
+  for (const s of servos) {
+    const enabled = (d[0] & (1 << s.ch)) !== 0;
+    $("ack"+s.ch).textContent=enabled?"固件指令 "+d[1+s.ch]+" µs":"未输出";
+    if (enabled && (walking() || walkState==="held")) showTarget(s.ch,d[1+s.ch]);
+  }
   instruments();
 }
 async function listen(r) {
@@ -161,6 +215,11 @@ async function pump() {
     }
     if(now-lastFrame>1100){void disconnect("遥测超时，已停止发送目标");return;}
     if(now-lastPing>200){lastPing=now;await send("panel ping");}
+    if (pendingCommand!==null) {
+      const command=pendingCommand;
+      pendingCommand=null;
+      await send(command);
+    }
     for(const [ch,us] of desired) {
       if(closing || !active) break;
       desired.delete(ch); await send("panel set "+ch+" "+us);
@@ -183,6 +242,12 @@ $("connect").onclick=async()=>{
       fallback[2*s.ch+1] = 1500+s.span;
     }
     setRanges(fallback);
+    stanceCenters=null;
+    walkAvailable=false;
+    tiltConfigurable=false;
+    tiltInput.value=15;
+    walkState="idle";
+    controls(false);
     port=picked;
     await port.setSignals({dataTerminalReady:false,requestToSend:false});
     writer=port.writable.getWriter();reader=port.readable.getReader();
@@ -192,6 +257,30 @@ $("connect").onclick=async()=>{
     openedAt=performance.now();helloAt=-Infinity;lastPing=0;
     pumpJob=setInterval(pump,50);
   } catch(e){await disconnect(e.name==="NotFoundError"?"未选择串口":"无法打开串口，请关闭 VS Code 串口监视器。"+e.message);}
+};
+$("stand").onclick=()=>{
+  if (!active || closing || stanceCenters===null || walking()) return;
+  desired.clear();
+  setWalkState("idle","正在进入预弯姿势");
+  pendingCommand="panel stand";
+  for (const s of servos) showTarget(s.ch, stanceCenters[s.ch]);
+};
+tiltInput.oninput=()=>controls(active);
+$("walk").onclick=()=>{
+  if (!active || closing || $("walk").disabled) return;
+  desired.clear();
+  pendingCommand=tiltConfigurable ? "panel walk "+tiltInput.valueAsNumber : "panel walk";
+  setWalkState("arming","正在进入预弯姿势");
+};
+$("finish").onclick=()=>{
+  if (!active || closing || !walking() || walkState==="ending") return;
+  if (pendingCommand?.startsWith("panel walk")) {
+    pendingCommand=null;
+    setWalkState("idle","已取消步态启动");
+    return;
+  }
+  pendingCommand="panel finish";
+  setWalkState("ending","正在保持当前姿势");
 };
 $("stop").onclick=()=>disconnect("已请求停止全部输出，串口已断开");
 window.addEventListener("pagehide",()=>{if(port) void disconnect("页面已关闭");});
