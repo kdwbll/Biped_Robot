@@ -622,8 +622,16 @@ void step_hang_test(uint32_t now_ms) {
     enter_off("suspended policy test finished");
     return;
   }
-  if (!imu_is_fresh(now_ms) || g_imu.tilt_deg > kHangTestMaxTiltDeg) {
-    enter_off("suspended policy test stopped by IMU");
+  const bool imu_fresh = imu_is_fresh(now_ms);
+  if (!imu_fresh || g_imu.tilt_deg > kHangTestMaxTiltDeg) {
+    const long pose_age_ms = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
+    const long gyro_age_ms = g_imu.gyro_valid ? static_cast<long>(now_ms - g_imu.last_gyro_ms) : -1;
+    const unsigned long steps = static_cast<unsigned long>(g_rl.step_count);
+    const unsigned mask = g_active_servo_mask;
+    enter_off(imu_fresh ? "suspended policy test tilt limit" : "suspended policy test IMU invalid or stale");
+    Serial.printf("[HANG_TEST_ABORT] elapsed=%lu ms step=%lu active_mask=%u imu_online=%u tilt=%.2f deg pose_age=%ld ms gyro_age=%ld ms\n",
+                  static_cast<unsigned long>(elapsed_ms), steps, mask,
+                  static_cast<unsigned>(g_imu.ok), g_imu.tilt_deg, pose_age_ms, gyro_age_ms);
     return;
   }
   if (elapsed_ms < kHangTestSettleMs || elapsed_ms >= return_start_ms) {
