@@ -84,7 +84,7 @@ struct RlState {
 
 BNO08x g_imu_dev;
 Servo g_servos[kActDim];
-bool g_servos_attached = false;
+int g_active_servo_count = 0;
 bool g_selftest_ok = false;
 
 RunMode g_mode = RunMode::OFF;
@@ -95,6 +95,8 @@ RlState g_rl;
 int g_bench_ch = -1;
 float g_bench_delta_us = 0.0f;
 
+constexpr int kLegServoCount = 4;  // Channels 0–3; channel 4 drives the central gear.
+static_assert(kActDim == kLegServoCount + 1);
 constexpr long kCrouchMaxOffsetUs = 40;
 constexpr float kCrouchSlewUs = 1.0f;  // Per 20 ms control tick.
 constexpr uint32_t kCrouchCenterSettleMs = 500;
@@ -129,24 +131,18 @@ const char* mode_name(RunMode m) {
   }
 }
 
-void attach_servos_if_needed() {
-  if (g_servos_attached) return;
-  for (int i = 0; i < kActDim; ++i) {
+void set_active_servo_count(int count) {
+  for (int i = count; i < g_active_servo_count; ++i) {
+    g_servos[i].detach();
+  }
+  for (int i = g_active_servo_count; i < count; ++i) {
     g_servos[i].setPeriodHertz(50);
     g_servos[i].attach(kServoCal[i].gpio_pin, 500, 2500);
     float neutral = clamp_f32(kServoCal[i].center_us, kServoCal[i].min_us, kServoCal[i].max_us);
     g_rl.hw_pwm_us[i] = neutral;
     g_servos[i].writeMicroseconds(static_cast<int>(lroundf(neutral)));
   }
-  g_servos_attached = true;
-}
-
-void detach_servos() {
-  if (!g_servos_attached) return;
-  for (int i = 0; i < kActDim; ++i) {
-    g_servos[i].detach();
-  }
-  g_servos_attached = false;
+  g_active_servo_count = count;
 }
 
 void reset_rl_internal_state() {
@@ -167,9 +163,10 @@ float sim_to_hw_pwm(int ch, float sim_us) {
 }
 
 // Smoothly slew physical servos toward desired physical pulse widths
-void write_hw_pwm_slewed(const float desired_hw_us[kActDim], float max_step_us) {
-  attach_servos_if_needed();
-  for (int i = 0; i < kActDim; ++i) {
+void write_hw_pwm_slewed(const float desired_hw_us[kActDim], float max_step_us,
+                          int count = kActDim) {
+  set_active_servo_count(count);
+  for (int i = 0; i < count; ++i) {
     const ServoChannelCal& c = kServoCal[i];
     float target = clamp_f32(desired_hw_us[i], c.min_us, c.max_us);
     float delta = clamp_f32(target - g_rl.hw_pwm_us[i], -max_step_us, max_step_us);
@@ -191,7 +188,7 @@ void enter_off(const char* reason) {
   g_bench_ch = -1;
   g_bench_delta_us = 0.0f;
   reset_rl_internal_state();
-  detach_servos();
+  set_active_servo_count(0);
   Serial.printf("[MODE] -> OFF / SERVOS DETACHED (%s)\n", reason);
 }
 
@@ -216,8 +213,8 @@ void start_crouch_test(const char* args) {
 
   // Original mechanism: reducing left PWM and increasing right PWM shortens
   // the legs. These are physical PWM directions, independent of RL dir_sign.
-  constexpr int direction[kActDim] = {-1, -1, 1, 1, 0};
-  for (int i = 0; i < kActDim; ++i) {
+  constexpr int direction[kLegServoCount] = {-1, -1, 1, 1};
+  for (int i = 0; i < kLegServoCount; ++i) {
     const ServoChannelCal& cal = kServoCal[i];
     float target = cal.center_us + direction[i] * static_cast<float>(offset);
     if (!std::isfinite(target) || target < cal.min_us || target > cal.max_us) {
@@ -226,11 +223,12 @@ void start_crouch_test(const char* args) {
     }
     g_crouch_target_us[i] = target;
   }
+  set_active_servo_count(kLegServoCount);
   g_mode = RunMode::CROUCH_TEST;
   g_crouch_start_ms = millis();
-  Serial.printf("[MODE] -> CROUCH offset=%+ld us; physical targets=[%.0f, %.0f, %.0f, %.0f, %.0f] us\n",
+  Serial.printf("[MODE] -> CROUCH offset=%+ld us; leg PWM targets=[%.0f, %.0f, %.0f, %.0f] us; ch 4 detached\n",
                 offset, g_crouch_target_us[0], g_crouch_target_us[1], g_crouch_target_us[2],
-                g_crouch_target_us[3], g_crouch_target_us[4]);
+                g_crouch_target_us[3]);
 }
 
 void step_crouch_test(uint32_t now_ms) {
@@ -241,12 +239,12 @@ void step_crouch_test(uint32_t now_ms) {
     return;
   }
   if (elapsed_ms >= kCrouchCenterSettleMs && elapsed_ms < kReturnStartMs) {
-    write_hw_pwm_slewed(g_crouch_target_us, kCrouchSlewUs);
+    write_hw_pwm_slewed(g_crouch_target_us, kCrouchSlewUs, kLegServoCount);
     return;
   }
   float neutral[kActDim];
   for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
-  write_hw_pwm_slewed(neutral, kCrouchSlewUs);
+  write_hw_pwm_slewed(neutral, kCrouchSlewUs, kLegServoCount);
 }
 
 bool enable_imu_reports() {
@@ -455,7 +453,7 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
   }
 
   // 3. Apply action -> logical PWM (slew limited) -> physical PWM (clamped)
-  attach_servos_if_needed();
+  set_active_servo_count(kActDim);
   const float speed_lim_rad = kServoNoLoadSpeedRadS * kControlDtSec;
   for (int i = 0; i < kActDim; ++i) {
     float desired_sim_us = kSimCenterUs + kServoCal[i].rl_amp_us * action[i];
@@ -494,7 +492,7 @@ void print_help() {
   Serial.println("  imu                 -> Stream 5 Hz IMU body-frame check");
   Serial.println("  zero                -> Zero yaw heading");
   Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
-  Serial.println("  crouch <offset_us>  -> Synchronized leg test, max 40 us; returns and detaches");
+  Serial.println("  crouch <offset_us>  -> Four leg channels only, max 40 us; returns and detaches");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  help                -> Print this menu");
