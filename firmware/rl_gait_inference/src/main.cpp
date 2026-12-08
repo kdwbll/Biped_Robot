@@ -15,7 +15,7 @@
 //       imu                 : Print 5 Hz body-frame gravity, gyro, yaw, tilt for axis check
 //       zero                : Zero current yaw heading
 //       bench <ch> <delta>  : Single-channel offset test (ch=0..4, delta in us)
-//       crouch <delta> [ch] : Timed test of all legs or one leg channel (delta in us)
+//       crouch <delta> [ch [observe]] : Timed leg test, optional single-channel observation
 //       hang                : Suspended 50 Hz RL closed-loop test (requires CALIBRATION_VERIFIED=1)
 //       walk                : Tethered ground RL test (requires CALIBRATION_VERIFIED=1 & ALLOW_GROUND_WALK=1)
 //       help                : Show command list & interlock state
@@ -103,12 +103,15 @@ constexpr long kSingleLegMaxOffsetUs = 30;
 constexpr long kCrouchMaxOffsetUs = 40;
 constexpr float kCrouchSlewUs = 1.0f;  // Per 20 ms control tick.
 constexpr uint32_t kCrouchCenterSettleMs = 500;
+constexpr uint32_t kObservationCenterSettleMs = 3000;
 constexpr uint32_t kCrouchTravelMs = 1000;
 constexpr uint32_t kCrouchHoldMs = 1000;
 constexpr uint32_t kSingleLegHoldMs = 3000;
 float g_crouch_target_us[kActDim] = {};
 uint8_t g_crouch_servo_mask = kLegServoMask;
 uint32_t g_crouch_start_ms = 0;
+int g_crouch_observation_channel = -1;
+bool g_crouch_ramp_reported = false;
 
 // Loop timers & serial buffer
 uint32_t g_last_ctrl_ms = 0;
@@ -206,7 +209,7 @@ void start_crouch_test(const char* args) {
   char* end = nullptr;
   long offset = std::strtol(args, &end, 10);
   if (end == args || (*end != '\0' && *end != ' ' && *end != '\t')) {
-    Serial.println("[ERR] Usage: crouch <offset_us> [ch 0..3]");
+    Serial.println("[ERR] Usage: crouch <offset_us> [ch 0..3 [observe]]");
     return;
   }
   int channel = -1;
@@ -214,7 +217,8 @@ void start_crouch_test(const char* args) {
   if (*end != '\0') {
     const char* channel_arg = end;
     const long parsed_channel = std::strtol(channel_arg, &end, 10);
-    if (end == channel_arg || parsed_channel < 0 || parsed_channel >= kLegServoCount) {
+    if (end == channel_arg || parsed_channel < 0 || parsed_channel >= kLegServoCount ||
+        (*end != '\0' && *end != ' ' && *end != '\t')) {
       Serial.println("[ERR] crouch channel must be 0..3");
       return;
     }
@@ -222,11 +226,16 @@ void start_crouch_test(const char* args) {
   }
   while (*end == ' ' || *end == '\t') ++end;
   const long max_offset = channel < 0 ? kCrouchMaxOffsetUs : kSingleLegMaxOffsetUs;
-  if (*end != '\0' || offset == 0 || offset < -max_offset || offset > max_offset) {
+  const bool observe = channel >= 0 && strcasecmp(end, "observe") == 0;
+  if (*end != '\0' && !observe) {
+    Serial.println("[ERR] Optional observe mode requires a single leg channel");
+    return;
+  }
+  if (offset == 0 || offset < -max_offset || offset > max_offset) {
     Serial.printf("[ERR] crouch expects a nonzero integer from -%ld to +%ld us\n", max_offset, max_offset);
     return;
   }
-  if (g_mode != RunMode::OFF && g_mode != RunMode::STOP) {
+  if (g_mode != RunMode::OFF && (observe || g_mode != RunMode::STOP)) {
     Serial.println("[BLOCKED] Exit the active mode with 'x' before crouch.");
     return;
   }
@@ -247,12 +256,19 @@ void start_crouch_test(const char* args) {
     g_crouch_target_us[i] = target;
   }
   g_crouch_servo_mask = mask;
+  g_crouch_observation_channel = observe ? channel : -1;
+  g_crouch_ramp_reported = false;
   set_active_servo_mask(mask);
   g_mode = RunMode::CROUCH_TEST;
   g_crouch_start_ms = millis();
   if (channel >= 0) {
     Serial.printf("[MODE] -> CROUCH ch %d only (GPIO %d); target=%.0f us; other channels detached\n",
                   channel, kServoCal[channel].gpio_pin, g_crouch_target_us[channel]);
+    if (observe) {
+      Serial.printf("[CROUCH] Holding ch %d at %.0f us for %lu ms before ramp\n",
+                    channel, kServoCal[channel].center_us,
+                    static_cast<unsigned long>(kObservationCenterSettleMs));
+    }
   } else {
     Serial.printf("[MODE] -> CROUCH offset=%+ld us; leg PWM targets=[%.0f, %.0f, %.0f, %.0f] us; ch 4 detached\n",
                   offset, g_crouch_target_us[0], g_crouch_target_us[1], g_crouch_target_us[2],
@@ -262,13 +278,22 @@ void start_crouch_test(const char* args) {
 
 void step_crouch_test(uint32_t now_ms) {
   const uint32_t hold_ms = g_crouch_servo_mask == kLegServoMask ? kCrouchHoldMs : kSingleLegHoldMs;
-  const uint32_t return_start_ms = kCrouchCenterSettleMs + kCrouchTravelMs + hold_ms;
+  const int channel = g_crouch_observation_channel;
+  const bool observe = channel >= 0;
+  const uint32_t settle_ms = observe ? kObservationCenterSettleMs : kCrouchCenterSettleMs;
+  const uint32_t return_start_ms = settle_ms + kCrouchTravelMs + hold_ms;
   const uint32_t elapsed_ms = now_ms - g_crouch_start_ms;
-  if (elapsed_ms >= return_start_ms + kCrouchTravelMs) {
-    enter_off("crouch test finished");
+  const uint32_t finish_ms = return_start_ms + (observe ? 0u : kCrouchTravelMs);
+  if (elapsed_ms >= finish_ms) {
+    enter_off(observe ? "crouch observation finished at target" : "crouch test finished");
     return;
   }
-  if (elapsed_ms >= kCrouchCenterSettleMs && elapsed_ms < return_start_ms) {
+  if (elapsed_ms >= settle_ms && elapsed_ms < return_start_ms) {
+    if (observe && !g_crouch_ramp_reported) {
+      Serial.printf("[CROUCH] Ramp ch %d from %.0f to %.0f us\n",
+                    channel, g_rl.hw_pwm_us[channel], g_crouch_target_us[channel]);
+      g_crouch_ramp_reported = true;
+    }
     write_hw_pwm_slewed(g_crouch_target_us, kCrouchSlewUs, g_crouch_servo_mask);
     return;
   }
@@ -522,7 +547,7 @@ void print_help() {
   Serial.println("  imu                 -> Stream 5 Hz IMU body-frame check");
   Serial.println("  zero                -> Zero yaw heading");
   Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
-  Serial.println("  crouch <offset_us> [ch 0..3] -> Timed test; max 40 us all legs or 30 us one channel");
+  Serial.println("  crouch <offset_us> [ch [observe]] -> Max 40 us all legs or 30 us one channel");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  help                -> Print this menu");
