@@ -23,6 +23,9 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <ESP32Servo.h>
+#if CONFIG_IDF_TARGET_ESP32
+#include <soc/ledc_struct.h>
+#endif
 #include <SparkFun_BNO08x_Arduino_Library.h>
 #include <cmath>
 #include <cstdlib>
@@ -87,6 +90,7 @@ struct RlState {
 
 BNO08x g_imu_dev;
 Servo g_servos[kActDim];
+int g_servo_pwm_channels[kActDim];
 uint8_t g_active_servo_mask = 0;
 bool g_selftest_ok = false;
 
@@ -156,12 +160,36 @@ void set_active_servo_mask(uint8_t mask) {
   for (int i = 0; i < kActDim; ++i) {
     if (!(attach_mask & (1u << i))) continue;
     g_servos[i].setPeriodHertz(50);
-    g_servos[i].attach(kServoCal[i].gpio_pin, 500, 2500);
+    g_servo_pwm_channels[i] = g_servos[i].attach(kServoCal[i].gpio_pin, 500, 2500);
     float neutral = clamp_f32(kServoCal[i].center_us, kServoCal[i].min_us, kServoCal[i].max_us);
     g_rl.hw_pwm_us[i] = neutral;
     g_servos[i].writeMicroseconds(static_cast<int>(lroundf(neutral)));
   }
   g_active_servo_mask = mask;
+}
+
+void write_policy_pwm(int i, float pulse_us) {
+  Servo& servo = g_servos[i];
+  const int rounded_us = static_cast<int>(lroundf(pulse_us));
+#if CONFIG_IDF_TARGET_ESP32
+  const int channel = g_servo_pwm_channels[i];
+  constexpr int channels_per_group = SOC_LEDC_CHANNEL_NUM;
+  if (servo.attached() && channel >= 0 && channel < LEDC_SPEED_MODE_MAX * channels_per_group) {
+    // Match ESP32Servo's 50 Hz conversion. An in-flight LEDC update can make
+    // the driver's next write wait a full PWM period on the original ESP32.
+    constexpr int pwm_period_us = 20000;
+    const int ticks = rounded_us * (1 << servo.readTimerWidth()) / pwm_period_us;
+    if (ticks != servo.readTicks()) {
+      const auto& output = LEDC.channel_group[channel / channels_per_group].channel[channel % channels_per_group];
+      if (output.conf1.duty_start) return;  // Retry the latest target next control tick.
+      servo.writeTicks(ticks);
+    }
+    g_rl.hw_pwm_us[i] = pulse_us;
+    return;
+  }
+#endif
+  servo.writeMicroseconds(rounded_us);
+  g_rl.hw_pwm_us[i] = pulse_us;
 }
 
 void reset_rl_internal_state() {
@@ -603,8 +631,7 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
 
     // Map to calibrated physical pulse width and write to servo
     float hw_us = sim_to_hw_pwm(i, g_rl.sim_pwm_us[i]);
-    g_rl.hw_pwm_us[i] = hw_us;
-    g_servos[i].writeMicroseconds(static_cast<int>(lroundf(hw_us)));
+    write_policy_pwm(i, hw_us);
     g_rl.prev_action[i] = action[i];
   }
 

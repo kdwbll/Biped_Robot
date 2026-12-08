@@ -1,6 +1,6 @@
 # Biped Robot：双足机器人复刻与仿真实验
 
-R10 台架支持五路手动脉宽和 BNO08x 实时姿态显示。已核对五路的实机方向，悬空策略短测在逐路回中后运行原策略 3 秒，腿部最大偏移 ±155 µs。新版面板连接后读取板端限位，四路腿部为 1200–1800 µs，中央转向为 1420–1580 µs。使用 Edge 打开[本地控制面板](firmware/rl_gait_inference/panel/index.html)，连接方式、引脚、限幅和失联行为见[固件说明](firmware/rl_gait_inference/README.md)。页面显示固件下发的脉宽和机身 IMU，关节角需实测。
+R10 台架支持五路手动脉宽和 BNO08x 实时姿态显示。已核对五路的实机方向，悬空策略短测在逐路回中后运行原策略 3 秒，腿部最大偏移 ±155 µs。原版 ESP32 的步态 PWM 输出避开了驱动等待上一笔更新的阻塞。新版面板连接后读取板端限位，四路腿部为 1200–1800 µs，中央转向为 1420–1580 µs。使用 Edge 打开[本地控制面板](firmware/rl_gait_inference/panel/index.html)，连接方式、引脚、限幅和失联行为见[固件说明](firmware/rl_gait_inference/README.md)。页面显示固件下发的脉宽和机身 IMU，关节角需实测。
 
 本项目基于 [XRobots / YouCanBuildBiPed](https://github.com/XRobots/YouCanBuildBiPed)，保存 SolidWorks 装配、打印资料、ESP32 工程、MuJoCo 模型、实验脚本和历史结果。原项目快照及其许可证保留在 [`upstream/`](upstream/)。
 
