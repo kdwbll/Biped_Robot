@@ -47,6 +47,7 @@ enum class RunMode : uint8_t {
   HANG_RL = 4,
   WALK_RL = 5,
   CROUCH_TEST = 6,
+  PANEL = 7,
 };
 
 struct ImuState {
@@ -137,6 +138,7 @@ const char* mode_name(RunMode m) {
     case RunMode::HANG_RL: return "HANG_RL";
     case RunMode::WALK_RL: return "WALK_RL";
     case RunMode::CROUCH_TEST: return "CROUCH";
+    case RunMode::PANEL: return "PANEL";
     default: return "UNKNOWN";
   }
 }
@@ -205,6 +207,53 @@ void enter_off(const char* reason) {
   reset_rl_internal_state();
   set_active_servo_mask(0);
   Serial.printf("[MODE] -> OFF / SERVOS DETACHED (%s)\n", reason);
+}
+
+// Absolute hardware pulse requests for the interactive, suspended bench panel.
+uint8_t g_panel_mask = 0;
+float g_panel_us[kActDim] = {};
+uint32_t g_panel_heartbeat_ms = 0;
+constexpr uint32_t kPanelTimeoutMs = 1200;
+
+void handle_panel(const char* args) {
+  if (strcmp(args, "open") == 0 && g_mode == RunMode::OFF) {
+    g_panel_mask = 0;
+    for (int i = 0; i < kActDim; ++i) g_panel_us[i] = kServoCal[i].center_us;
+    g_panel_heartbeat_ms = millis();
+    g_mode = RunMode::PANEL;
+    Serial.println("[PANEL] READY 1");
+    return;
+  }
+  if (g_mode != RunMode::PANEL) {
+    Serial.println("[PANEL] CLOSED");
+    return;
+  }
+  if (millis() - g_panel_heartbeat_ms >= kPanelTimeoutMs) {
+    enter_off("panel heartbeat expired");
+    return;
+  }
+  if (strcmp(args, "ping") == 0) {
+    g_panel_heartbeat_ms = millis();
+    return;
+  }
+  if (strncmp(args, "set ", 4) == 0) {
+    const char* cursor = args + 4;
+    char* end = nullptr;
+    long ch = strtol(cursor, &end, 10);
+    if (end != cursor && *end == ' ' && ch >= 0 && ch < kActDim) {
+      cursor = end + 1;
+      long us = strtol(cursor, &end, 10);
+      const ServoChannelCal& cal = kServoCal[ch];
+      float span = ch == 4 ? kBenchMaxHipDeltaUs : kObservationMaxOffsetUs;
+      if (end != cursor && *end == '\0' && us >= cal.center_us - span &&
+          us <= cal.center_us + span && us >= cal.min_us && us <= cal.max_us) {
+        g_panel_us[ch] = static_cast<float>(us);
+        g_panel_mask |= 1u << ch;
+        return;
+      }
+    }
+  }
+  Serial.println("[PANEL] INVALID");
 }
 
 void start_crouch_test(const char* args) {
@@ -575,6 +624,17 @@ void handle_command(const char* raw_line) {
   if (*raw_line == '\0') return;
 
   const bool stop = strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0;
+  if (strncmp(raw_line, "panel ", 6) == 0) {
+    handle_panel(raw_line + 6);
+    return;
+  }
+  if (g_mode == RunMode::PANEL) {
+    if (strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0 || stop)
+      enter_off("panel stopped");
+    else
+      Serial.println("[PANEL] INVALID");
+    return;
+  }
   if (g_mode == RunMode::CROUCH_TEST && stop) {
     enter_off("crouch test aborted");
   } else if (stop) {
@@ -681,6 +741,16 @@ void log_telemetry(uint32_t now_ms) {
   if (now_ms - g_last_log_ms < 200u) return;  // 5 Hz logging
   g_last_log_ms = now_ms;
 
+  if (g_mode == RunMode::PANEL) {
+    const long aq = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
+    const long ag = g_imu.gyro_valid ? static_cast<long>(now_ms - g_imu.last_gyro_ms) : -1;
+    Serial.printf("[PANEL] DATA %u %.0f %.0f %.0f %.0f %.0f %ld %ld %.5f %.5f %.5f %.2f %.2f %.3f %.3f %.3f\n",
+                  g_active_servo_mask, g_rl.hw_pwm_us[0], g_rl.hw_pwm_us[1], g_rl.hw_pwm_us[2],
+                  g_rl.hw_pwm_us[3], g_rl.hw_pwm_us[4], aq, ag, g_imu.g_body[0], g_imu.g_body[1],
+                  g_imu.g_body[2], g_imu.yaw_rel_rad * kRadToDeg, g_imu.tilt_deg,
+                  g_imu.gyro_body[0], g_imu.gyro_body[1], g_imu.gyro_body[2]);
+    return;
+  }
   if (g_mode == RunMode::IMU_TEST) {
     uint32_t age_q = g_imu.quat_valid ? (now_ms - g_imu.last_quat_ms) : 9999u;
     uint32_t age_g = g_imu.gyro_valid ? (now_ms - g_imu.last_gyro_ms) : 9999u;
@@ -763,6 +833,13 @@ void loop() {
       write_hw_pwm_slewed(target, 5.0f);
       break;
     }
+
+    case RunMode::PANEL:
+      if (millis() - g_panel_heartbeat_ms >= kPanelTimeoutMs)
+        enter_off("panel heartbeat expired");
+      else
+        write_hw_pwm_slewed(g_panel_us, 2.0f, g_panel_mask);
+      break;
 
     case RunMode::CROUCH_TEST:
       step_crouch_test(millis());

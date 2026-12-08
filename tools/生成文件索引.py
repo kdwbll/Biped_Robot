@@ -84,6 +84,13 @@ def python_info(path):
 
 def describe(path,rel):
  name=path.name;ext=path.suffix.lower();parts=rel.parts
+ if parts[:3]==('firmware','rl_gait_inference','panel'):
+  panel_files={
+   'index.html':('R10 五路脉宽和机身姿态联调台','在桌面 Edge 或 Chrome 中打开，选择 ESP32 串口。'),
+   'panel.js':('串口握手、目标脉宽、遥测解码、装配连线与姿态显示','由同目录 index.html 自动加载。'),
+   'panel.css':('舵机滑块布局与人工地平仪样式','与 index.html 同目录保存，浏览器自动加载。'),
+   'r10.png':('由 R10 MuJoCo 装配生成的舵机位置底图','供面板连线定位，与 panel.js 中的投影坐标配套。')}
+  if name in panel_files:return panel_files[name]
  if 'foot_r10' in parts and ext in ('.sldasm','.sldprt'):
   if name=='Biped_R10.SLDASM':
    return 'R10 双足总装配，包含两只 R10 足底','从 SolidWorks 2025 打开此文件，保留同目录引用文件。'

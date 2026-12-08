@@ -1,5 +1,7 @@
 # Biped Robot：双足机器人复刻与仿真实验
 
+R10 台架支持五路手动脉宽和 BNO08x 实时姿态显示。使用 Edge 打开[本地控制面板](firmware/rl_gait_inference/panel/index.html)，连接方式、引脚、限幅和失联行为见[固件说明](firmware/rl_gait_inference/README.md)。页面显示固件下发的脉宽和机身 IMU，关节角需实测。
+
 本项目基于 [XRobots / YouCanBuildBiPed](https://github.com/XRobots/YouCanBuildBiPed)，保存 SolidWorks 装配、打印资料、ESP32 工程、MuJoCo 模型、实验脚本和历史结果。原项目快照及其许可证保留在 [`upstream/`](upstream/)。
 
 **项目仍在核验阶段：没有经过实物标定，也没有验证可靠行走。** 本仓库中的站立结果、模型权重、材料和齿轮参数是实验或假设，不能直接作为实物控制参数。当前不自动启动训练。

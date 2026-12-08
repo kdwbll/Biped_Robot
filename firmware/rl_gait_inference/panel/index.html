@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>R10 · 舵机联调台</title>
+<link rel="stylesheet" href="panel.css"><script src="panel.js" defer></script>
+</head>
+<body>
+<header><div class="brand"><b>R10</b><span>双足机器人</span></div><span class="port">ESP32　/　115200 baud</span></header>
+<main>
+<div class="toolbar"><div><h1>舵机联调台</h1><p id="state" role="status">串口未连接</p></div>
+<div class="buttons"><button id="stop" disabled>■　停止输出</button><button id="connect">连接串口</button></div></div>
+<div class="work" id="work"><section class="model"><h2>整机装配</h2><div id="diagram"><img id="robot" src="r10.png" alt="R10 CAD 装配，中央小齿轮位于机身顶部，两侧腿各有上腿和膝部舵机"></div><span class="caption">R10 · CAD 正面斜视</span></section>
+<section class="control"><h2>舵机脉宽 <small>50 Hz</small></h2><div id="channels"></div></section><svg id="wires" aria-hidden="true"></svg></div>
+<section class="imu"><div class="imhead"><h2>机身姿态 <small>BNO08x</small></h2><span id="fresh">等待串口数据</span></div>
+<div class="instruments">
+<div class="horizon" id="att" role="img" aria-label="人工地平仪，等待姿态"><div id="sky"></div><i></i><strong id="noatt">等待姿态</strong></div>
+<div class="metrics"><div>前倾为正<b id="pitch">—</b></div><div>左倾为正<b id="roll">—</b></div><div>航向 · 左转为正<b id="yaw">—</b></div><div>总倾角<b id="tilt">—</b></div></div>
+<div class="gyro"><span>机身角速度 <small>°/s</small></span><b id="rates">X —　 Y —　 Z —</b><small id="ages">姿态 —　陀螺仪 —</small></div>
+</div></section>
+<p class="note">架空联调。拖动一条滑块时，仅该路加入输出；已启用的通道保持各自目标。停止输出会撤掉全部 PWM，电源仍接通。</p>
+</main></body></html>
