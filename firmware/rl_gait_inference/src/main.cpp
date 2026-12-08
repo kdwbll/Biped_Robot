@@ -526,7 +526,7 @@ void initialize_imu() {
   Serial.println("[IMU] unavailable; recheck power and wiring before restarting.");
 }
 
-constexpr uint32_t kHangTestSettleMs = 600;
+constexpr uint32_t kHangTestAttachIntervalMs = 1650;
 constexpr uint32_t kHangTestRunMs = 3000;
 constexpr uint32_t kHangTestReturnMs = 700;
 constexpr float kHangTestStartTiltDeg = 10.0f;
@@ -535,6 +535,7 @@ constexpr float kHangTestLegSpanUs = 60.0f;
 constexpr float kHangTestYawSpanUs = 25.0f;
 constexpr float kHangTestSlewUs = 2.0f;
 uint32_t g_hang_test_start_ms = 0;
+uint32_t g_hang_test_last_attach_ms = 0;
 
 void stop_after_policy_failure(const char* reason) {
   if (g_mode == RunMode::HANG_TEST) enter_off(reason);
@@ -617,11 +618,6 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
 
 void step_hang_test(uint32_t now_ms) {
   const uint32_t elapsed_ms = now_ms - g_hang_test_start_ms;
-  constexpr uint32_t return_start_ms = kHangTestSettleMs + kHangTestRunMs;
-  if (elapsed_ms >= return_start_ms + kHangTestReturnMs) {
-    enter_off("suspended policy test finished");
-    return;
-  }
   const bool imu_fresh = imu_is_fresh(now_ms);
   if (!imu_fresh || g_imu.tilt_deg > kHangTestMaxTiltDeg) {
     const long pose_age_ms = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
@@ -634,7 +630,23 @@ void step_hang_test(uint32_t now_ms) {
                   static_cast<unsigned>(g_imu.ok), g_imu.tilt_deg, pose_age_ms, gyro_age_ms);
     return;
   }
-  if (elapsed_ms < kHangTestSettleMs || elapsed_ms >= return_start_ms) {
+  const uint32_t since_attach_ms = now_ms - g_hang_test_last_attach_ms;
+  if (g_active_servo_mask != kAllServoMask) {
+    if (g_active_servo_mask != 0 && since_attach_ms < kHangTestAttachIntervalMs) return;
+    // Build the mask in ascending channel order, adding only one servo per stage.
+    const uint8_t next_mask = static_cast<uint8_t>(g_active_servo_mask | (g_active_servo_mask + 1u));
+    set_active_servo_mask(next_mask);
+    g_hang_test_last_attach_ms = millis();
+    Serial.printf("[HANG_TEST_ARM] active_mask=%u\n", static_cast<unsigned>(next_mask));
+    return;
+  }
+  if (since_attach_ms < kHangTestAttachIntervalMs) return;
+  constexpr uint32_t return_start_ms = kHangTestAttachIntervalMs + kHangTestRunMs;
+  if (since_attach_ms >= return_start_ms + kHangTestReturnMs) {
+    enter_off("suspended policy test finished");
+    return;
+  }
+  if (since_attach_ms >= return_start_ms) {
     float neutral[kActDim];
     for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
     write_hw_pwm_slewed(neutral, kHangTestSlewUs);
@@ -643,6 +655,7 @@ void step_hang_test(uint32_t now_ms) {
   if (g_rl.step_count == 0) {
     g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
     g_imu.yaw_rel_rad = 0.0f;
+    Serial.println("[HANG_TEST_RUN] policy started");
   }
   step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false);
 }
@@ -742,8 +755,9 @@ void handle_command(const char* raw_line) {
     }
     reset_rl_internal_state();
     g_hang_test_start_ms = now_ms;
+    g_hang_test_last_attach_ms = now_ms;
     g_mode = RunMode::HANG_TEST;
-    Serial.println("[MODE] -> HANG_TEST (3 s policy, limited pulses; x to detach)");
+    Serial.println("[MODE] -> HANG_TEST (staged neutral, then 3 s policy; x to detach)");
   } else if (strcasecmp(raw_line, "hang") == 0) {
 #if !CALIBRATION_VERIFIED
     Serial.println("[BLOCKED] `hang` disabled because CALIBRATION_VERIFIED == 0.");
