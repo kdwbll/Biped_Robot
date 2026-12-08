@@ -84,6 +84,19 @@ def python_info(path):
 
 def describe(path,rel):
  name=path.name;ext=path.suffix.lower();parts=rel.parts
+ if parts[:3]==('firmware','rl_gait_inference','android'):
+  android_files={
+   'README.md':('手机端供电、安装、配对和构建说明','首次手机联调前阅读。'),
+   'AndroidManifest.xml':('安卓应用入口、版本和附近设备权限声明','由 build.ps1 打包。'),
+   'build.ps1':('编译、打包及验证 R10 本地调试 APK','按照安卓 README 传入 JDK、SDK 和输出目录。'),
+   'MainActivity.java':('机器人控制按钮、倾角设置和姿态视图','随手机应用编译，连接后点击启用控制。'),
+   'BipedLink.java':('BLE 扫描、配对、GATT 指令、心跳与遥测解码','由 MainActivity 调用，离开控制页时结束连接。'),
+  }
+  if name in android_files:return android_files[name]
+ if parts[:2]==('firmware','rl_gait_inference') and name=='phone_ble.h':
+  return ('手机 BLE 传输接口和命令定义','由 RL 固件主循环和 phone_ble.cpp 引用。')
+ if parts[:2]==('firmware','rl_gait_inference') and name=='phone_ble.cpp':
+  return ('ESP32 BLE 配对、GATT 控制队列和遥测发送实现','随 PlatformIO 固件编译。在 USB 串口用 ble-pin 查看本板配对码。')
  if parts[:3]==('firmware','rl_gait_inference','panel'):
   panel_files={
    'index.html':('R10 五路脉宽和机身姿态联调台','在桌面 Edge 或 Chrome 中打开，选择 ESP32 串口。'),
