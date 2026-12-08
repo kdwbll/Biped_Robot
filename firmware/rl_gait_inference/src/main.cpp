@@ -48,6 +48,7 @@ enum class RunMode : uint8_t {
   WALK_RL = 5,
   CROUCH_TEST = 6,
   PANEL = 7,
+  HANG_TEST = 8,
 };
 
 struct ImuState {
@@ -138,6 +139,7 @@ const char* mode_name(RunMode m) {
     case RunMode::WALK_RL: return "WALK_RL";
     case RunMode::CROUCH_TEST: return "CROUCH";
     case RunMode::PANEL: return "PANEL";
+    case RunMode::HANG_TEST: return "HANG_TEST";
     default: return "UNKNOWN";
   }
 }
@@ -524,13 +526,28 @@ void initialize_imu() {
   Serial.println("[IMU] unavailable; recheck power and wiring before restarting.");
 }
 
+constexpr uint32_t kHangTestSettleMs = 600;
+constexpr uint32_t kHangTestRunMs = 3000;
+constexpr uint32_t kHangTestReturnMs = 700;
+constexpr float kHangTestStartTiltDeg = 10.0f;
+constexpr float kHangTestMaxTiltDeg = 15.0f;
+constexpr float kHangTestLegSpanUs = 60.0f;
+constexpr float kHangTestYawSpanUs = 25.0f;
+constexpr float kHangTestSlewUs = 2.0f;
+uint32_t g_hang_test_start_ms = 0;
+
+void stop_after_policy_failure(const char* reason) {
+  if (g_mode == RunMode::HANG_TEST) enter_off(reason);
+  else enter_stop(reason);
+}
+
 void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
   if (!g_selftest_ok) {
-    enter_stop("policy self-test failed");
+    stop_after_policy_failure("policy self-test failed");
     return;
   }
   if (!imu_is_fresh(now_ms)) {
-    enter_stop("IMU timeout or invalid data");
+    stop_after_policy_failure("IMU timeout or invalid data");
     return;
   }
   if (enforce_tilt_cutoff && g_imu.tilt_deg > kMaxSafeTiltDeg) {
@@ -562,7 +579,7 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
   bool ok = eval_policy(obs, action);
   g_rl.last_infer_us = micros() - t0;
   if (!ok) {
-    enter_stop("non-finite MLP input/output");
+    stop_after_policy_failure("non-finite MLP input/output");
     return;
   }
 
@@ -571,8 +588,13 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
   const float speed_lim_rad = kServoNoLoadSpeedRadS * kControlDtSec;
   for (int i = 0; i < kActDim; ++i) {
     float desired_sim_us = kSimCenterUs + kServoCal[i].rl_amp_us * action[i];
-    float delta = clamp_f32(desired_sim_us - g_rl.sim_pwm_us[i],
-                            -kServoCal[i].rl_slew_us, kServoCal[i].rl_slew_us);
+    float slew_us = kServoCal[i].rl_slew_us;
+    if (g_mode == RunMode::HANG_TEST) {
+      const float span = i < kLegServoCount ? kHangTestLegSpanUs : kHangTestYawSpanUs;
+      desired_sim_us = clamp_f32(desired_sim_us, kSimCenterUs - span, kSimCenterUs + span);
+      slew_us = kHangTestSlewUs;
+    }
+    float delta = clamp_f32(desired_sim_us - g_rl.sim_pwm_us[i], -slew_us, slew_us);
     g_rl.sim_pwm_us[i] = clamp_f32(g_rl.sim_pwm_us[i] + delta, 500.0f, 2500.0f);
 
     // Update internal servo target estimator (exact match to theoretical_servo.py::step)
@@ -593,6 +615,30 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
   g_rl.phase = fmodf((static_cast<float>(g_rl.step_count) * kControlDtSec) / kGaitPeriodSec, 1.0f);
 }
 
+void step_hang_test(uint32_t now_ms) {
+  const uint32_t elapsed_ms = now_ms - g_hang_test_start_ms;
+  constexpr uint32_t return_start_ms = kHangTestSettleMs + kHangTestRunMs;
+  if (elapsed_ms >= return_start_ms + kHangTestReturnMs) {
+    enter_off("suspended policy test finished");
+    return;
+  }
+  if (!imu_is_fresh(now_ms) || g_imu.tilt_deg > kHangTestMaxTiltDeg) {
+    enter_off("suspended policy test stopped by IMU");
+    return;
+  }
+  if (elapsed_ms < kHangTestSettleMs || elapsed_ms >= return_start_ms) {
+    float neutral[kActDim];
+    for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
+    write_hw_pwm_slewed(neutral, kHangTestSlewUs);
+    return;
+  }
+  if (g_rl.step_count == 0) {
+    g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
+    g_imu.yaw_rel_rad = 0.0f;
+  }
+  step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false);
+}
+
 void print_help() {
   Serial.println("\n================ ESP32 RL GAIT INFERENCE ================");
   Serial.printf("Model   : %s\n", kPolicyModelLabel);
@@ -607,6 +653,7 @@ void print_help() {
   Serial.println("  zero                -> Zero yaw heading");
   Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
   Serial.println("  crouch <offset_us> [ch [observe]] -> Max 40 us all legs, 30 us one channel, 60 us observe");
+  Serial.println("  hang-test CONFIRMED -> 3 s limited RL test; mechanically suspend first");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  help                -> Print this menu");
@@ -626,6 +673,11 @@ void handle_command(const char* raw_line) {
   if (*raw_line == '\0') return;
 
   const bool stop = strcasecmp(raw_line, "s") == 0 || strcasecmp(raw_line, "stop") == 0;
+  if (g_mode == RunMode::HANG_TEST) {
+    if (stop || strcasecmp(raw_line, "x") == 0 || strcasecmp(raw_line, "off") == 0)
+      enter_off("suspended policy test aborted");
+    return;
+  }
   if (strncmp(raw_line, "panel ", 6) == 0) {
     handle_panel(raw_line + 6);
     return;
@@ -673,6 +725,17 @@ void handle_command(const char* raw_line) {
     Serial.printf("[MODE] -> BENCH ch %d (%s, GPIO %d) sim_delta=%+.1f us -> target_hw=%.1f us\n",
                   ch, kServoCal[ch].name, kServoCal[ch].gpio_pin,
                   delta, sim_to_hw_pwm(ch, kSimCenterUs + delta));
+  } else if (strcmp(raw_line, "hang-test CONFIRMED") == 0) {
+    const uint32_t now_ms = millis();
+    if (g_mode != RunMode::OFF || !g_selftest_ok || !imu_is_fresh(now_ms) ||
+        g_imu.tilt_deg > kHangTestStartTiltDeg) {
+      Serial.println("[BLOCKED] hang-test requires OFF, passing self-test, fresh IMU and upright torso");
+      return;
+    }
+    reset_rl_internal_state();
+    g_hang_test_start_ms = now_ms;
+    g_mode = RunMode::HANG_TEST;
+    Serial.println("[MODE] -> HANG_TEST (3 s policy, limited pulses; x to detach)");
   } else if (strcasecmp(raw_line, "hang") == 0) {
 #if !CALIBRATION_VERIFIED
     Serial.println("[BLOCKED] `hang` disabled because CALIBRATION_VERIFIED == 0.");
@@ -717,6 +780,10 @@ void handle_command(const char* raw_line) {
 void poll_serial() {
   while (Serial.available() > 0) {
     char c = static_cast<char>(Serial.read());
+    if (c == ' ' && g_cmd_len == 0 && g_mode == RunMode::HANG_TEST) {
+      enter_off("suspended policy test aborted");
+      continue;
+    }
     // Spacebar acts as instant panic stop without waiting for newline
     if (c == ' ' && g_cmd_len == 0 && (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL)) {
       enter_stop("instant spacebar panic stop");
@@ -760,7 +827,8 @@ void log_telemetry(uint32_t now_ms) {
                   g_imu.g_body[0], g_imu.g_body[1], g_imu.g_body[2],
                   g_imu.gyro_body[0], g_imu.gyro_body[1], g_imu.gyro_body[2],
                   g_imu.yaw_rel_rad * kRadToDeg, g_imu.tilt_deg, age_q, age_g);
-  } else if (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL) {
+  } else if (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL ||
+             g_mode == RunMode::HANG_TEST) {
     Serial.printf("[%s] step=%4u infer=%4uus tilt=%4.1fdeg yaw=%+5.1fdeg pwm=[%.0f,%.0f,%.0f,%.0f,%.0f]%s\n",
                   mode_name(g_mode), g_rl.step_count, g_rl.last_infer_us,
                   g_imu.tilt_deg, g_imu.yaw_rel_rad * kRadToDeg,
@@ -846,6 +914,10 @@ void loop() {
 
     case RunMode::CROUCH_TEST:
       step_crouch_test(millis());
+      break;
+
+    case RunMode::HANG_TEST:
+      step_hang_test(now_ms);
       break;
 
     case RunMode::HANG_RL:

@@ -88,12 +88,14 @@ struct ServoChannelCal {
   float rl_slew_us;   // Max pulse change per 20 ms tick (us), matches MuJoCo base_slew_us
 };
 
+// Suspended R10 sign test: increasing PWM on either knee moves its foot
+// opposite to increasing the corresponding simulated servo command.
 static constexpr ServoChannelCal kServoCal[5] = {
     // name        pin  center_us  dir_sign  min_us   max_us   rl_amp_us  rl_slew_us
     {"L0_upper",   14,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 0: Left upper  (upstream servo3)
-    {"L0_knee",    27,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 1: Left lower  (upstream servo4)
+    {"L0_knee",    27,  1500.0f,   -1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 1: Left lower  (upstream servo4)
     {"L1_upper",   13,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 2: Right upper (upstream servo1)
-    {"L1_knee",    12,  1500.0f,   +1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 3: Right lower (upstream servo2; CHECK GPIO12!)
+    {"L1_knee",    12,  1500.0f,   -1.0f,   1200.0f, 1800.0f,  155.0f,    5.0f},  // ch 3: Right lower (upstream servo2; CHECK GPIO12!)
     {"hip_yaw",    26,  1500.0f,   +1.0f,   1420.0f, 1580.0f,   25.0f,    5.0f},  // ch 4: Central hip (upstream servo5)
 };
 
