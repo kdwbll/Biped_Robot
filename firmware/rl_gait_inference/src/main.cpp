@@ -528,14 +528,16 @@ void initialize_imu() {
 
 constexpr uint32_t kHangTestAttachIntervalMs = 1650;
 constexpr uint32_t kHangTestRunMs = 3000;
-constexpr uint32_t kHangTestReturnMs = 700;
+constexpr uint32_t kHangTestReturnTimeoutMs = 2500;
+constexpr uint32_t kHangTestNeutralHoldMs = 120;
 constexpr float kHangTestStartTiltDeg = 10.0f;
 constexpr float kHangTestMaxTiltDeg = 15.0f;
-constexpr float kHangTestLegSpanUs = 60.0f;
+constexpr float kHangTestLegSpanUs = 80.0f;
 constexpr float kHangTestYawSpanUs = 25.0f;
 constexpr float kHangTestSlewUs = 2.0f;
 uint32_t g_hang_test_start_ms = 0;
 uint32_t g_hang_test_last_attach_ms = 0;
+uint32_t g_hang_test_neutral_since_ms = 0;
 
 void stop_after_policy_failure(const char* reason) {
   if (g_mode == RunMode::HANG_TEST) enter_off(reason);
@@ -642,14 +644,23 @@ void step_hang_test(uint32_t now_ms) {
   }
   if (since_attach_ms < kHangTestAttachIntervalMs) return;
   constexpr uint32_t return_start_ms = kHangTestAttachIntervalMs + kHangTestRunMs;
-  if (since_attach_ms >= return_start_ms + kHangTestReturnMs) {
-    enter_off("suspended policy test finished");
-    return;
-  }
   if (since_attach_ms >= return_start_ms) {
+    if (since_attach_ms - return_start_ms >= kHangTestReturnTimeoutMs) {
+      enter_off("suspended policy return timed out");
+      return;
+    }
     float neutral[kActDim];
     for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
     write_hw_pwm_slewed(neutral, kHangTestSlewUs);
+    for (int i = 0; i < kActDim; ++i) {
+      if (g_rl.hw_pwm_us[i] != neutral[i]) return;
+    }
+    if (g_hang_test_neutral_since_ms == 0) {
+      g_hang_test_neutral_since_ms = since_attach_ms;
+      Serial.println("[HANG_TEST_NEUTRAL] all targets at neutral");
+    }
+    if (since_attach_ms - g_hang_test_neutral_since_ms >= kHangTestNeutralHoldMs)
+      enter_off("suspended policy test finished");
     return;
   }
   if (g_rl.step_count == 0) {
@@ -756,6 +767,7 @@ void handle_command(const char* raw_line) {
     reset_rl_internal_state();
     g_hang_test_start_ms = now_ms;
     g_hang_test_last_attach_ms = now_ms;
+    g_hang_test_neutral_since_ms = 0;
     g_mode = RunMode::HANG_TEST;
     Serial.println("[MODE] -> HANG_TEST (staged neutral, then 3 s policy; x to detach)");
   } else if (strcasecmp(raw_line, "hang") == 0) {
