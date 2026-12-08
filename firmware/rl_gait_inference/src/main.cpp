@@ -99,12 +99,13 @@ constexpr int kLegServoCount = 4;  // Channels 0–3; channel 4 drives the centr
 static_assert(kActDim == kLegServoCount + 1);
 constexpr uint8_t kLegServoMask = (1u << kLegServoCount) - 1u;
 constexpr uint8_t kAllServoMask = (1u << kActDim) - 1u;
-constexpr long kSingleLegMaxOffsetUs = 15;
+constexpr long kSingleLegMaxOffsetUs = 30;
 constexpr long kCrouchMaxOffsetUs = 40;
 constexpr float kCrouchSlewUs = 1.0f;  // Per 20 ms control tick.
 constexpr uint32_t kCrouchCenterSettleMs = 500;
 constexpr uint32_t kCrouchTravelMs = 1000;
 constexpr uint32_t kCrouchHoldMs = 1000;
+constexpr uint32_t kSingleLegHoldMs = 3000;
 float g_crouch_target_us[kActDim] = {};
 uint8_t g_crouch_servo_mask = kLegServoMask;
 uint32_t g_crouch_start_ms = 0;
@@ -260,13 +261,14 @@ void start_crouch_test(const char* args) {
 }
 
 void step_crouch_test(uint32_t now_ms) {
-  constexpr uint32_t kReturnStartMs = kCrouchCenterSettleMs + kCrouchTravelMs + kCrouchHoldMs;
+  const uint32_t hold_ms = g_crouch_servo_mask == kLegServoMask ? kCrouchHoldMs : kSingleLegHoldMs;
+  const uint32_t return_start_ms = kCrouchCenterSettleMs + kCrouchTravelMs + hold_ms;
   const uint32_t elapsed_ms = now_ms - g_crouch_start_ms;
-  if (elapsed_ms >= kReturnStartMs + kCrouchTravelMs) {
+  if (elapsed_ms >= return_start_ms + kCrouchTravelMs) {
     enter_off("crouch test finished");
     return;
   }
-  if (elapsed_ms >= kCrouchCenterSettleMs && elapsed_ms < kReturnStartMs) {
+  if (elapsed_ms >= kCrouchCenterSettleMs && elapsed_ms < return_start_ms) {
     write_hw_pwm_slewed(g_crouch_target_us, kCrouchSlewUs, g_crouch_servo_mask);
     return;
   }
@@ -520,7 +522,7 @@ void print_help() {
   Serial.println("  imu                 -> Stream 5 Hz IMU body-frame check");
   Serial.println("  zero                -> Zero yaw heading");
   Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
-  Serial.println("  crouch <offset_us> [ch 0..3] -> Timed test; max 40 us all legs or 15 us one channel");
+  Serial.println("  crouch <offset_us> [ch 0..3] -> Timed test; max 40 us all legs or 30 us one channel");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  help                -> Print this menu");
