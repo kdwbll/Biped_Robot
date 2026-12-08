@@ -81,6 +81,8 @@ struct RlState {
   // Last actual physical PWM written to each servo (us)
   float hw_pwm_us[kActDim] = {1500.0f, 1500.0f, 1500.0f, 1500.0f, 1500.0f};
   uint32_t last_infer_us = 0;
+  uint32_t last_imu_poll_us = 0;
+  uint32_t last_policy_step_us = 0;
 };
 
 BNO08x g_imu_dev;
@@ -532,9 +534,7 @@ constexpr uint32_t kHangTestReturnTimeoutMs = 2500;
 constexpr uint32_t kHangTestNeutralHoldMs = 120;
 constexpr float kHangTestStartTiltDeg = 10.0f;
 constexpr float kHangTestMaxTiltDeg = 15.0f;
-constexpr float kHangTestLegSpanUs = 80.0f;
-constexpr float kHangTestYawSpanUs = 25.0f;
-constexpr float kHangTestSlewUs = 2.0f;
+constexpr float kHangTestReturnSlewUs = 5.0f;
 uint32_t g_hang_test_start_ms = 0;
 uint32_t g_hang_test_last_attach_ms = 0;
 uint32_t g_hang_test_neutral_since_ms = 0;
@@ -591,13 +591,8 @@ void step_rl_policy(uint32_t now_ms, bool enforce_tilt_cutoff) {
   const float speed_lim_rad = kServoNoLoadSpeedRadS * kControlDtSec;
   for (int i = 0; i < kActDim; ++i) {
     float desired_sim_us = kSimCenterUs + kServoCal[i].rl_amp_us * action[i];
-    float slew_us = kServoCal[i].rl_slew_us;
-    if (g_mode == RunMode::HANG_TEST) {
-      const float span = i < kLegServoCount ? kHangTestLegSpanUs : kHangTestYawSpanUs;
-      desired_sim_us = clamp_f32(desired_sim_us, kSimCenterUs - span, kSimCenterUs + span);
-      slew_us = kHangTestSlewUs;
-    }
-    float delta = clamp_f32(desired_sim_us - g_rl.sim_pwm_us[i], -slew_us, slew_us);
+    const float slew_us = kServoCal[i].rl_slew_us;
+    const float delta = clamp_f32(desired_sim_us - g_rl.sim_pwm_us[i], -slew_us, slew_us);
     g_rl.sim_pwm_us[i] = clamp_f32(g_rl.sim_pwm_us[i] + delta, 500.0f, 2500.0f);
 
     // Update internal servo target estimator (exact match to theoretical_servo.py::step)
@@ -651,7 +646,7 @@ void step_hang_test(uint32_t now_ms) {
     }
     float neutral[kActDim];
     for (int i = 0; i < kActDim; ++i) neutral[i] = kServoCal[i].center_us;
-    write_hw_pwm_slewed(neutral, kHangTestSlewUs);
+    write_hw_pwm_slewed(neutral, kHangTestReturnSlewUs);
     for (int i = 0; i < kActDim; ++i) {
       if (g_rl.hw_pwm_us[i] != neutral[i]) return;
     }
@@ -668,7 +663,9 @@ void step_hang_test(uint32_t now_ms) {
     g_imu.yaw_rel_rad = 0.0f;
     Serial.println("[HANG_TEST_RUN] policy started");
   }
+  const uint32_t step_start_us = micros();
   step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false);
+  g_rl.last_policy_step_us = micros() - step_start_us;
 }
 
 void print_help() {
@@ -768,6 +765,9 @@ void handle_command(const char* raw_line) {
     g_hang_test_start_ms = now_ms;
     g_hang_test_last_attach_ms = now_ms;
     g_hang_test_neutral_since_ms = 0;
+    g_rl.last_policy_step_us = 0;
+    g_rl.last_imu_poll_us = 0;
+    g_rl.last_infer_us = 0;
     g_mode = RunMode::HANG_TEST;
     Serial.println("[MODE] -> HANG_TEST (staged neutral, then 3 s policy; x to detach)");
   } else if (strcasecmp(raw_line, "hang") == 0) {
@@ -861,8 +861,14 @@ void log_telemetry(uint32_t now_ms) {
                   g_imu.g_body[0], g_imu.g_body[1], g_imu.g_body[2],
                   g_imu.gyro_body[0], g_imu.gyro_body[1], g_imu.gyro_body[2],
                   g_imu.yaw_rel_rad * kRadToDeg, g_imu.tilt_deg, age_q, age_g);
-  } else if (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL ||
-             g_mode == RunMode::HANG_TEST) {
+  } else if (g_mode == RunMode::HANG_TEST) {
+    Serial.printf("[HANG_TEST] step=%4u infer=%4uus tilt=%4.1fdeg yaw=%+5.1fdeg pwm=[%.0f,%.0f,%.0f,%.0f,%.0f] imu=%luus policy=%luus\n",
+                  g_rl.step_count, g_rl.last_infer_us, g_imu.tilt_deg, g_imu.yaw_rel_rad * kRadToDeg,
+                  g_rl.hw_pwm_us[0], g_rl.hw_pwm_us[1], g_rl.hw_pwm_us[2],
+                  g_rl.hw_pwm_us[3], g_rl.hw_pwm_us[4],
+                  static_cast<unsigned long>(g_rl.last_imu_poll_us),
+                  static_cast<unsigned long>(g_rl.last_policy_step_us));
+  } else if (g_mode == RunMode::HANG_RL || g_mode == RunMode::WALK_RL) {
     Serial.printf("[%s] step=%4u infer=%4uus tilt=%4.1fdeg yaw=%+5.1fdeg pwm=[%.0f,%.0f,%.0f,%.0f,%.0f]%s\n",
                   mode_name(g_mode), g_rl.step_count, g_rl.last_infer_us,
                   g_imu.tilt_deg, g_imu.yaw_rel_rad * kRadToDeg,
@@ -902,7 +908,9 @@ void setup() {
 void loop() {
   uint32_t now_ms = millis();
   poll_serial();
+  const uint32_t poll_start_us = micros();
   poll_imu(now_ms);
+  const uint32_t poll_us = micros() - poll_start_us;
   now_ms = millis();
 
   if (now_ms - g_last_ctrl_ms < kControlPeriodMs) {
@@ -951,6 +959,7 @@ void loop() {
       break;
 
     case RunMode::HANG_TEST:
+      g_rl.last_imu_poll_us = poll_us;
       step_hang_test(now_ms);
       break;
 
