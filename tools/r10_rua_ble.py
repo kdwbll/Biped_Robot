@@ -29,6 +29,7 @@ def decode_status(data):
         "pose_valid": bool(flags & 1),
         "gyro_valid": bool(flags & 2),
         "lift_trial_supported": bool(flags & 4),
+        "lift_trial_no_tilt_supported": bool(flags & 8),
         "tilt_deg": tilt if flags & 1 else None,
         "roll_deg": roll if flags & 1 else None,
         "pitch_deg": pitch if flags & 1 else None,
@@ -70,16 +71,20 @@ async def run(args):
         status = await asyncio.wait_for(frames.get(), 4)
         if args.action == "status":
             return {"address": device.address, "status": status}
-        return await suspended_walk(client, frames, status, args.seconds, lift_trial=args.lift_trial)
+        return await suspended_walk(client, frames, status, args.seconds, lift_trial=args.lift_trial,
+                                    no_tilt_cutoff=args.no_tilt_cutoff)
 
 
-async def suspended_walk(client, frames, initial, seconds, *, lift_trial=False):
+async def suspended_walk(client, frames, initial, seconds, *, lift_trial=False, no_tilt_cutoff=False):
     if initial["mode"] != "off" or initial["active_pwm_mask"] != 0:
         raise RuntimeError("R10 is not idle with PWM detached")
     if not initial["pose_valid"] or not initial["gyro_valid"] or not 0 <= initial["tilt_deg"] <= 10:
         raise RuntimeError("Need fresh IMU telemetry and upright body (tilt <= 10 degrees)")
     if lift_trial and not initial["lift_trial_supported"]:
         raise RuntimeError("The installed R10 firmware does not support the lift trial")
+    if no_tilt_cutoff and (not lift_trial or not initial["lift_trial_no_tilt_supported"]):
+        raise RuntimeError("Disabling the tilt cutoff requires firmware support and the suspended lift trial")
+    tilt_limit = 0 if no_tilt_cutoff else 15
 
     async def send(opcode, value=0):
         await asyncio.wait_for(client.write_gatt_char(COMMAND_UUID, bytes((ord(opcode), value)), response=True), 0.65)
@@ -115,7 +120,7 @@ async def suspended_walk(client, frames, initial, seconds, *, lift_trial=False):
         await send("A")
         if not await wait_until(lambda s: s["mode"] == "ready", loop.time() + 2, {"off"}):
             raise RuntimeError("Firmware did not grant control")
-        await send("L" if lift_trial else "W", 15)
+        await send("L" if lift_trial else "W", tilt_limit)
         if not await wait_until(lambda s: s["mode"] == "walking" and s["active_pwm_mask"] == 31,
                                 loop.time() + 16, {"ready", "preparing", "walking"}):
             raise RuntimeError("Firmware did not enter the walking state")
@@ -141,9 +146,12 @@ def main():
     parser.add_argument("--seconds", type=float, default=1.0, help="Suspended walking duration after preparation")
     parser.add_argument("--suspended", action="store_true", help="Confirm the robot is supported with both feet clear")
     parser.add_argument("--lift-trial", action="store_true", help="Select the optional higher-lift suspended trial")
+    parser.add_argument("--no-tilt-cutoff", action="store_true", help="Skip the in-motion tilt cutoff for this lift trial")
     args = parser.parse_args()
     if args.lift_trial and args.action != "walk":
         parser.error("--lift-trial requires walk")
+    if args.no_tilt_cutoff and not args.lift_trial:
+        parser.error("--no-tilt-cutoff requires --lift-trial")
     if not 1 <= args.scan_seconds <= 15:
         parser.error("--scan-seconds must be between 1 and 15")
     try:

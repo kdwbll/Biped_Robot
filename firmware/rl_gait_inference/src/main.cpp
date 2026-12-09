@@ -267,6 +267,7 @@ bool g_panel_frozen = false;
 bool start_hang_test(uint32_t now_ms, bool from_panel);
 
 void freeze_panel_walk() {
+  if (g_panel_walk_tilt_deg == 0) g_panel_walk_tilt_deg = kHangTestMaxTiltDeg;
   for (int i = 0; i < kActDim; ++i) g_panel_us[i] = g_rl.hw_pwm_us[i];
   g_panel_mask = g_active_servo_mask;
   g_panel_stance_hold = false;
@@ -337,9 +338,10 @@ void handle_panel(const char* args) {
     if (strcmp(args, "finish") == 0) freeze_panel_walk();
     return;
   }
-  const bool lift_trial = strcmp(args, "walk-lift") == 0;
+  const bool lift_trial_no_tilt = strcmp(args, "walk-lift no-tilt") == 0;
+  const bool lift_trial = lift_trial_no_tilt || strcmp(args, "walk-lift") == 0;
   if (lift_trial || strcmp(args, "walk") == 0 || strncmp(args, "walk ", 5) == 0) {
-    long tilt_deg = kHangTestMaxTiltDeg;
+    long tilt_deg = lift_trial_no_tilt ? 0 : kHangTestMaxTiltDeg;
     if (args[4] == ' ') {
       const char* value = args + 5;
       char* end = nullptr;
@@ -778,7 +780,7 @@ void step_hang_test(uint32_t now_ms) {
   const uint32_t elapsed_ms = now_ms - g_hang_test_start_ms;
   const bool imu_fresh = imu_is_fresh(now_ms);
   const int tilt_limit_deg = g_panel_walk ? g_panel_walk_tilt_deg : kHangTestMaxTiltDeg;
-  if (!imu_fresh || g_imu.tilt_deg > tilt_limit_deg) {
+  if (!imu_fresh || (tilt_limit_deg > 0 && g_imu.tilt_deg > tilt_limit_deg)) {
     const long pose_age_ms = g_imu.quat_valid ? static_cast<long>(now_ms - g_imu.last_quat_ms) : -1;
     const long gyro_age_ms = g_imu.gyro_valid ? static_cast<long>(now_ms - g_imu.last_gyro_ms) : -1;
     const unsigned long steps = static_cast<unsigned long>(g_rl.step_count);
@@ -863,7 +865,7 @@ void print_help() {
   Serial.println("  bench <ch> <delta>  -> Test 1 channel (ch=0..4, delta in us)");
   Serial.println("  crouch <offset_us> [ch [observe]] -> Max 40 us all legs, 30 us one channel, 60 us observe");
   Serial.println("  hang-test CONFIRMED -> 3 s limited RL test; mechanically suspend first");
-  Serial.println("  panel walk-lift     -> R10 suspended lift trial; 4 s maximum, 15 deg cutoff");
+  Serial.println("  panel walk-lift [no-tilt] -> R10 suspended lift trial; 4 s maximum");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  ble-pin             -> Show local Android pairing code");
@@ -1056,8 +1058,9 @@ void poll_phone() {
         case 'H': handle_panel("finish"); break;
         case 'X': enter_off("phone stop"); break;
         case 'L':
-          if (g_mode == RunMode::PANEL && command.value == kHangTestMaxTiltDeg) {
-            handle_panel("walk-lift");
+          if (g_mode == RunMode::PANEL &&
+              (command.value == 0 || command.value == kHangTestMaxTiltDeg)) {
+            handle_panel(command.value == 0 ? "walk-lift no-tilt" : "walk-lift");
             if (g_phone_owns_panel)
               g_phone_notice = g_mode == RunMode::HANG_TEST ? PhoneNotice::NONE : PhoneNotice::BLOCKED;
           }
@@ -1088,7 +1091,9 @@ void log_phone(uint32_t now_ms) {
   const bool pose = g_imu.quat_valid && now_ms - g_imu.last_quat_ms <= 250;
   const bool gyro = g_imu.gyro_valid && now_ms - g_imu.last_gyro_ms <= 250;
   constexpr uint8_t kLiftTrialSupported = 1u << 2;
-  uint8_t data[20] = {1, state, static_cast<uint8_t>(pose | (gyro << 1) | kLiftTrialSupported), g_active_servo_mask,
+  constexpr uint8_t kLiftTrialNoTiltSupported = 1u << 3;
+  uint8_t data[20] = {1, state, static_cast<uint8_t>(pose | (gyro << 1) | kLiftTrialSupported |
+                      kLiftTrialNoTiltSupported), g_active_servo_mask,
                       static_cast<uint8_t>(g_phone_notice), static_cast<uint8_t>(g_panel_walk_tilt_deg)};
   const float angles[] = {
     atan2f(g_imu.g_body[1], -g_imu.g_body[2]) * kRadToDeg,
