@@ -52,6 +52,7 @@ def python_info(path):
  'restore_checkpoint':('从展开文件恢复模型检查点','按 README 的检查点恢复步骤使用。'),
  '恢复模型检查点':('从展开文件恢复本地 SB3 检查点','运行 `python tools/恢复模型检查点.py --help` 查看参数；不启动训练。'),
  '生成文件索引':('按仓库实际文件生成本清单','在仓库根目录运行 `python tools/生成文件索引.py`。'),
+ 'r10_rua_ble':('通过电脑 BLE 读取 R10 姿态，或进行有时限的架空步态对照','安装 bleak 并完成 Windows 配对后运行 status；架空试验使用 walk --lift-trial --suspended --seconds 2.8。'),
  'build_foot_r10_variant':('从 SolidWorks R10 足底导出生成两侧网格和 MuJoCo 模型','安装 NumPy 和 trimesh 后，在仓库根目录运行 `python simulation/build_foot_r10_variant.py`。'),
  'export_esp32_policy':('将解包版 SB3 PPO 策略导出为 ESP32 C++ 权重头文件并做浮点/IMU 数学对齐校验','在仓库根目录运行 `python simulation/gait_rl_v8/export_esp32_policy.py --checkpoint-dir <检查点目录>`；不启动训练或烧录。'),
  }

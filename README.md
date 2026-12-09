@@ -2,6 +2,8 @@
 
 安卓手机可经 ESP32 的 BLE 操作 R10 架空步态、调整倾角保护、查看姿态并撤销 PWM。[安装、配对和构建说明](firmware/rl_gait_inference/android/README.md)
 
+R10 有一组可选的架空抬脚参数，将腿部策略幅度从 155 提到 170 µs，并将完整步态周期从 1.40 缩短到 1.32 秒。[蓝牙台架测试方法和 MuJoCo 对照](firmware/rl_gait_inference/README.md#r10-抬脚与步频架空对照)
+
 R10 台架支持五路手动脉宽和 BNO08x 实时姿态显示。已核对五路的实机方向，悬空策略短测在逐路接入后移到实机预弯站姿，再运行原策略 3 秒。Edge 面板支持持续运行悬空步态、手动结束并保持当前姿势，以及单独保持预弯。持续运行用于架空观察，面板倾角保护可在 15°–60° 间设定，默认 15°。落地行走仍需验证。原版 ESP32 的步态 PWM 输出避开了驱动等待上一笔更新的阻塞。新版面板连接后读取板端限位，四路腿部为 1200–1800 µs，中央转向为 1420–1580 µs。使用 Edge 打开[本地控制面板](firmware/rl_gait_inference/panel/index.html)，连接方式、引脚、限幅和失联行为见[固件说明](firmware/rl_gait_inference/README.md)。页面显示固件下发的脉宽和机身 IMU，关节角需实测。
 
 本项目基于 [XRobots / YouCanBuildBiPed](https://github.com/XRobots/YouCanBuildBiPed)，保存 SolidWorks 装配、打印资料、ESP32 工程、MuJoCo 模型、实验脚本和历史结果。原项目快照及其许可证保留在 [`upstream/`](upstream/)。
