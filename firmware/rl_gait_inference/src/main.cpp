@@ -34,6 +34,7 @@
 
 #include "robot_calibration.h"
 #include "mlp_policy.h"
+#include "original_gait.h"
 #include "phone_ble.h"
 
 using namespace biped_rl;
@@ -264,6 +265,10 @@ bool g_panel_stance_hold = false;
 bool g_panel_walk = false;
 bool g_panel_lift_trial = false;
 bool g_panel_frozen = false;
+bool g_panel_original_walk = false;
+OriginalGait g_original_gait;
+int g_original_drive = 0;
+int g_original_turn = 0;
 bool start_hang_test(uint32_t now_ms, bool from_panel);
 
 void freeze_panel_walk() {
@@ -340,10 +345,11 @@ void handle_panel(const char* args) {
   }
   const bool lift_trial_no_tilt = strcmp(args, "walk-lift no-tilt") == 0;
   const bool lift_trial = lift_trial_no_tilt || strcmp(args, "walk-lift") == 0;
-  if (lift_trial || strcmp(args, "walk") == 0 || strncmp(args, "walk ", 5) == 0) {
+  const bool original = strncmp(args, "walk-original ", 14) == 0;
+  if (original || lift_trial || strcmp(args, "walk") == 0 || strncmp(args, "walk ", 5) == 0) {
     long tilt_deg = lift_trial_no_tilt ? 0 : kHangTestMaxTiltDeg;
-    if (args[4] == ' ') {
-      const char* value = args + 5;
+    if (original || args[4] == ' ') {
+      const char* value = args + (original ? 14 : 5);
       char* end = nullptr;
       tilt_deg = strtol(value, &end, 10);
       if (end == value || *end != '\0' ||
@@ -355,7 +361,9 @@ void handle_panel(const char* args) {
     if (start_hang_test(millis(), true)) {
       g_panel_walk_tilt_deg = static_cast<int>(tilt_deg);
       g_panel_lift_trial = lift_trial;
-      Serial.println(lift_trial ? "[PANEL] WALK LIFT ARM" : "[PANEL] WALK ARM");
+      g_panel_original_walk = original;
+      if (original) Serial.println("[PANEL] WALK ORIGINAL ARM");
+      else Serial.println(lift_trial ? "[PANEL] WALK LIFT ARM" : "[PANEL] WALK ARM");
     } else {
       Serial.println("[PANEL] WALK BLOCKED");
     }
@@ -758,6 +766,9 @@ bool start_hang_test(uint32_t now_ms, bool from_panel) {
       !imu_is_fresh(now_ms) || g_imu.tilt_deg > kHangTestStartTiltDeg) return false;
   g_panel_walk = from_panel;
   g_panel_lift_trial = false;
+  g_panel_original_walk = false;
+  g_original_drive = 0;
+  g_original_turn = 0;
   g_panel_frozen = false;
   reset_rl_internal_state();
   g_hang_test_start_ms = now_ms;
@@ -843,10 +854,29 @@ void step_hang_test(uint32_t now_ms) {
   if (g_rl.step_count == 0) {
     g_imu.yaw_zero_rad = g_imu.yaw_abs_rad;
     g_imu.yaw_rel_rad = 0.0f;
-    Serial.println(g_panel_walk ? "[PANEL] WALK RUN" : "[HANG_TEST_RUN] policy started");
+    if (g_panel_original_walk) {
+      g_original_gait.reset(now_ms);
+      Serial.println("[PANEL] WALK ORIGINAL RUN");
+    } else {
+      Serial.println(g_panel_walk ? "[PANEL] WALK RUN" : "[HANG_TEST_RUN] policy started");
+    }
   }
   const uint32_t step_start_us = micros();
-  step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false, g_panel_lift_trial);
+  if (g_panel_original_walk) {
+    const float pitch_deg = atan2f(g_imu.g_body[0], hypotf(g_imu.g_body[1], g_imu.g_body[2])) * kRadToDeg;
+    float pwm[kActDim];
+    g_original_gait.step(now_ms, pitch_deg, g_original_drive, g_original_turn, pwm);
+    for (int i = 0; i < kActDim; ++i) {
+      const auto& cal = kServoCal[i];
+      const float target = clamp_f32(pwm[i], cal.min_us, cal.max_us);
+      const float max_step_us = i == 4 ? 5.0f : 8.0f;
+      const float delta = clamp_f32(target - g_rl.hw_pwm_us[i], -max_step_us, max_step_us);
+      write_policy_pwm(i, g_rl.hw_pwm_us[i] + delta);
+    }
+    ++g_rl.step_count;
+  } else {
+    step_rl_policy(now_ms, /*enforce_tilt_cutoff=*/false, g_panel_lift_trial);
+  }
   g_rl.last_policy_step_us = micros() - step_start_us;
 }
 
@@ -866,6 +896,7 @@ void print_help() {
   Serial.println("  crouch <offset_us> [ch [observe]] -> Max 40 us all legs, 30 us one channel, 60 us observe");
   Serial.println("  hang-test CONFIRMED -> 3 s limited RL test; mechanically suspend first");
   Serial.println("  panel walk-lift [no-tilt] -> R10 suspended lift trial; 4 s maximum");
+  Serial.println("  panel walk-original <tilt> -> XRobots suspended gait, jog in place");
   Serial.println("  hang                -> Suspended 50 Hz RL test (needs CALIBRATION_VERIFIED=1)");
   Serial.println("  walk                -> Ground tethered RL walk (needs both locks = 1)");
   Serial.println("  ble-pin             -> Show local Android pairing code");
@@ -1057,6 +1088,13 @@ void poll_phone() {
         case 'S': handle_panel("stand"); break;
         case 'H': handle_panel("finish"); break;
         case 'X': enter_off("phone stop"); break;
+        case 'D':
+          if (g_mode == RunMode::HANG_TEST && g_panel_original_walk &&
+              (command.value >> 4) <= 14 && (command.value & 15) <= 14) {
+            g_original_drive = (command.value >> 4) - 7;
+            g_original_turn = (command.value & 15) - 7;
+          }
+          break;
         case 'L':
           if (g_mode == RunMode::PANEL &&
               (command.value == 0 || command.value == kHangTestMaxTiltDeg)) {
@@ -1066,10 +1104,12 @@ void poll_phone() {
           }
           break;
         case 'W':
+        case 'K':
           if (g_mode == RunMode::PANEL && command.value >= kHangTestMaxTiltDeg &&
               command.value <= kPanelWalkMaxTiltDeg) {
-            char args[12];
-            snprintf(args, sizeof(args), "walk %u", static_cast<unsigned>(command.value));
+            char args[20];
+            snprintf(args, sizeof(args), "%s %u", command.opcode == 'K' ? "walk-original" : "walk",
+                     static_cast<unsigned>(command.value));
             handle_panel(args);
             if (g_phone_owns_panel)
               g_phone_notice = g_mode == RunMode::HANG_TEST ? PhoneNotice::NONE : PhoneNotice::BLOCKED;
@@ -1092,8 +1132,10 @@ void log_phone(uint32_t now_ms) {
   const bool gyro = g_imu.gyro_valid && now_ms - g_imu.last_gyro_ms <= 250;
   constexpr uint8_t kLiftTrialSupported = 1u << 2;
   constexpr uint8_t kLiftTrialNoTiltSupported = 1u << 3;
+  constexpr uint8_t kOriginalGaitSupported = 1u << 4;
+  const bool original = g_phone_owns_panel && g_mode == RunMode::HANG_TEST && g_panel_original_walk;
   uint8_t data[20] = {1, state, static_cast<uint8_t>(pose | (gyro << 1) | kLiftTrialSupported |
-                      kLiftTrialNoTiltSupported), g_active_servo_mask,
+                      kLiftTrialNoTiltSupported | kOriginalGaitSupported | (original << 5)), g_active_servo_mask,
                       static_cast<uint8_t>(g_phone_notice), static_cast<uint8_t>(g_panel_walk_tilt_deg)};
   const float angles[] = {
     atan2f(g_imu.g_body[1], -g_imu.g_body[2]) * kRadToDeg,
