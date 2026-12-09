@@ -289,7 +289,7 @@ public final class MainActivity extends Activity implements BipedLink.Listener {
         String label = mode < modes.length ? modes[mode] : "未知状态";
         if (originalActive && mode == 3) label = "原版步态运行中";
         if (moving || mode == 4) label += " · 保护 " + frame.cutoff + "°";
-        if (frame.notice == 1) label = "启动被拒绝，请核对 IMU 和机身是否直立";
+        if (frame.notice == 1 && adjustable) label = "启动被拒绝，请核对 IMU 和机身是否直立";
         if (frame.notice == 2) label = "已触发倾角保护，PWM 已撤掉";
         if (frame.notice == 3) label = "IMU 或心跳保护触发，PWM 已撤掉";
         posture.setText(label);
