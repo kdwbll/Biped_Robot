@@ -85,6 +85,39 @@ def python_info(path):
 
 def describe(path,rel):
  name=path.name;ext=path.suffix.lower();parts=rel.parts
+ if parts[:3]==('hardware','R10','RevD'):
+  board_files={
+   'BOM.csv':('Rev D 元件清单', '核对器件型号、数量和封装。'),
+   'Board.png':('Rev D 双层布线预览', '检查布局与五组舵机插头方向。'),
+   'Control.png':('ESP32 控制原理图预览', '对照 P1 查看 IMU 与舵机接口。'),
+   'Drill_NPTH_Through.DRL':('非金属化安装孔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Drill_PTH_Through.DRL':('金属化通孔和槽孔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Drill_PTH_Through_Via.DRL':('金属化过孔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'FlyingProbeTesting.json':('飞针测试焊盘与网络', '核对焊盘分组和网表。'),
+   'Gerber_BoardOutlineLayer.GKO':('板框复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_BottomLayer.GBL':('底层铜箔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_BottomSilkscreenLayer.GBO':('底层丝印复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_BottomSolderMaskLayer.GBS':('底层阻焊复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_DocumentLayer.GDL':('文档层复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_DrillDrawingLayer.GDD':('钻孔图复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopLayer.GTL':('顶层铜箔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopPasteMaskLayer.GTP':('顶层钢网复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopSilkscreenLayer.GTO':('顶层丝印复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopSolderMaskLayer.GTS':('顶层阻焊复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'P1.esch2':('控制原理图源文件', '在工程中检查 ESP32、舵机和 IMU 接线。'),
+   'P2.esch2':('电源原理图源文件', '在工程中检查 DC 输入和两路稳压。'),
+   'PCB1.epcb2':('Rev D PCB 设计源文件', '在工程中查看封装、走线及覆铜。'),
+   'PCB下单必读.txt':('嘉立创下单文档入口', '查阅厂商文件说明。'),
+   'Panel1.epan2':('拼板文档', '由嘉立创工程加载，当前按单板复核。'),
+   'Power.png':('3S 输入和降压原理图预览', '对照 P2 核对电源网络。'),
+   'R10 Compact RevD.eprj3':('嘉立创专业版工程入口', '保留同目录全部子文件夹，用专业版打开。'),
+   'R10_RevD.net':('Rev D Protel2 网表', '与 PCB 和飞针测试网络对照。'),
+   'R10_RevD_Fit.pdf':('安装孔及插座实尺寸校样', '按 100% 打印并核对 50 mm 标尺。'),
+   'README.md':('Rev D 原理、安装与上电检查', '先核对模块几何、电源及保护条件。'),
+   'Schematic1.ecfg':('原理图配置', '与两张图页一起保留。'),
+   'eprj3-intro.md':('嘉立创文件夹工程格式说明', '修改原生文件前阅读。'),
+  }
+  if name in board_files:return board_files[name]
  if parts[:3]==('firmware','rl_gait_inference','android'):
   android_files={
    'README.md':('手机端供电、安装、配对和构建说明','首次手机联调前阅读。'),
