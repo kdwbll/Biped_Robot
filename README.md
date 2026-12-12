@@ -1,6 +1,10 @@
 # Biped Robot：双足机器人复刻与仿真实验
 
+[R10 紧凑电控板 Rev D](hardware/R10/RevD/) 集成 3S 电池输入、降压和五组三针舵机接口。用嘉立创 EDA 专业版打开完整工程目录中的 `.eprj3`，按原尺寸打印[试装图](hardware/R10/RevD/R10_RevD_Fit.pdf)。裸板约 50 × 80 mm，ESP32 天线端伸出板边。已完成 PCB 设计检查，实物配合和五路带载能力待验证。
+
 安卓手机可经 ESP32 的 BLE 操作 R10 架空步态、调整倾角保护、查看姿态并撤销 PWM。[安装、配对和构建说明](firmware/rl_gait_inference/android/README.md)
+
+安卓 App 1.1 可选择适配 R10 舵机的 XRobots 原版步态，并用两条滑块调节前后步幅和转向。[原版步态映射和架空测试](firmware/rl_gait_inference/README.md#xrobots-原版步态)
 
 R10 有一组可选的架空抬脚参数，将腿部策略幅度从 155 提到 170 µs，并将完整步态周期从 1.40 缩短到 1.32 秒。[蓝牙台架测试方法和 MuJoCo 对照](firmware/rl_gait_inference/README.md#r10-抬脚与步频架空对照)
 

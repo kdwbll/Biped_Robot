@@ -11,3 +11,7 @@
 *.png binary
 *.jpg binary
 *.jpeg binary
+
+# Preserve exported board files byte for byte across platforms.
+hardware/R10/RevD/** -text
+hardware/R10/RevD/*.md text eol=lf

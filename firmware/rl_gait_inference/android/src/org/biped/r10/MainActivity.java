@@ -33,11 +33,15 @@ public final class MainActivity extends Activity implements BipedLink.Listener {
     private static final int ORANGE = 0xffffb49d;
     private static final int NEARBY_REQUEST = 1;
     private static final int ENABLE_REQUEST = 2;
+    private static final int DRIVE_CENTER = 7;
+    private static final int ORIGINAL_SUPPORTED = 1 << 4;
+    private static final int ORIGINAL_ACTIVE = 1 << 5;
     private BipedLink link;
     private BipedLink.Frame frame;
-    private TextView connection, posture, angles, gyro;
+    private TextView connection, posture, angles, gyro, driveStatus;
     private ProgressBar bar;
-    private Button connect, arm, stand, walk, hold, stop;
+    private Button connect, arm, stand, walk, originalWalk, hold, stop, centerDrive;
+    private SeekBar drive, steer;
     private EditText cutoff;
 
     private final BroadcastReceiver bonds = new BroadcastReceiver() {
@@ -107,26 +111,45 @@ public final class MainActivity extends Activity implements BipedLink.Listener {
         tilt.addView(cutoff, new LinearLayout.LayoutParams(dp(65), -2));
         control.addView(tilt);
 
-        walk = button("开始走路", MINT);
+        originalWalk = button("开始原版步态", MINT);
+        walk = button("开始 RL 步态", TEXT);
         hold = button("结束并保持", TEXT);
         stop = button("停止输出", ORANGE);
-        control.addView(buttonRow(walk, hold));
+        control.addView(buttonRow(originalWalk, walk));
+        control.addView(hold);
         control.addView(stop);
         arm.setOnClickListener(v -> link.send('A', 0));
         stand.setOnClickListener(v -> link.send('S', 0));
-        walk.setOnClickListener(v -> {
-            int degrees = cutoffValue();
-            if (degrees >= 15 && degrees <= 60) {
-                cutoff.clearFocus();
-                link.send('W', degrees);
-            }
-        });
+        walk.setOnClickListener(v -> startWalk('W'));
+        originalWalk.setOnClickListener(v -> startWalk('K'));
         hold.setOnClickListener(v -> link.send('H', 0));
         stop.setOnClickListener(v -> link.send('X', 0));
         cutoff.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { render(); }
             @Override public void afterTextChanged(Editable s) {}
+        });
+
+        LinearLayout movement = card(root);
+        movement.addView(text("原版方向控制", 20, TEXT));
+        driveStatus = text("等待启动原版步态", 15, MUTED);
+        movement.addView(driveStatus);
+        drive = directionSlider(movement, "后退  ←  步幅  →  前进");
+        steer = directionSlider(movement, "右转  ←  转向  →  左转");
+        centerDrive = button("步幅和转向归零", TEXT);
+        movement.addView(centerDrive);
+        SeekBar.OnSeekBarChangeListener directionChanged = new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar slider, int progress, boolean fromUser) {
+                if (fromUser) sendDirection();
+            }
+            @Override public void onStartTrackingTouch(SeekBar slider) {}
+            @Override public void onStopTrackingTouch(SeekBar slider) {}
+        };
+        drive.setOnSeekBarChangeListener(directionChanged);
+        steer.setOnSeekBarChangeListener(directionChanged);
+        centerDrive.setOnClickListener(v -> {
+            clearDirection();
+            sendDirection();
         });
 
         LinearLayout imu = card(root);
@@ -141,6 +164,46 @@ public final class MainActivity extends Activity implements BipedLink.Listener {
         gyro = text("陀螺仪 —", 15, MUTED);
         imu.addView(gyro);
         root.addView(text("保持手机页面在前台。离开页面或蓝牙断开会撤掉 PWM。", 13, MUTED));
+    }
+
+    private SeekBar directionSlider(LinearLayout card, String label) {
+        card.addView(text(label, 15, TEXT));
+        SeekBar slider = new SeekBar(this);
+        slider.setMax(2 * DRIVE_CENTER);
+        slider.setProgress(DRIVE_CENTER);
+        slider.setContentDescription(label);
+        card.addView(slider);
+        return slider;
+    }
+
+    private void startWalk(char opcode) {
+        int degrees = cutoffValue();
+        if (degrees >= 15 && degrees <= 60) {
+            cutoff.clearFocus();
+            clearDirection();
+            link.send(opcode, degrees);
+        }
+    }
+
+    private void clearDirection() {
+        drive.setProgress(DRIVE_CENTER);
+        steer.setProgress(DRIVE_CENTER);
+    }
+
+    private void sendDirection() {
+        int step = drive.getProgress();
+        int turn = steer.getProgress();
+        link.send('D', (step << 4) | turn);
+        updateDirectionLabel();
+    }
+
+    private void updateDirectionLabel() {
+        if (frame == null || (frame.flags & ORIGINAL_ACTIVE) == 0) {
+            driveStatus.setText("启动原版步态后可调节方向");
+            return;
+        }
+        driveStatus.setText(String.format(Locale.ROOT, "步幅 %+d   转向 %+d",
+                drive.getProgress() - DRIVE_CENTER, steer.getProgress() - DRIVE_CENTER));
     }
 
     private void startConnection() {
@@ -199,11 +262,19 @@ public final class MainActivity extends Activity implements BipedLink.Listener {
         boolean moving = mode == 2 || mode == 3;
         boolean adjustable = mode == 1 || mode == 4 || mode == 5;
         boolean owns = mode >= 1 && mode <= 5;
+        boolean originalSupported = frame != null && (frame.flags & ORIGINAL_SUPPORTED) != 0;
+        boolean originalActive = moving && (frame.flags & ORIGINAL_ACTIVE) != 0;
         arm.setEnabled(mode == 0);
         stand.setEnabled(adjustable);
         int limit = cutoffValue();
         cutoff.setEnabled(!moving && mode != 6);
         walk.setEnabled(adjustable && limit >= 15 && limit <= 60);
+        originalWalk.setEnabled(originalSupported && adjustable && limit >= 15 && limit <= 60);
+        drive.setEnabled(originalActive);
+        steer.setEnabled(originalActive);
+        centerDrive.setEnabled(originalActive);
+        if (!originalActive) clearDirection();
+        updateDirectionLabel();
         hold.setEnabled(moving);
         stop.setEnabled(owns);
         if (frame == null) {
@@ -216,8 +287,9 @@ public final class MainActivity extends Activity implements BipedLink.Listener {
         String[] modes = {"PWM 已撤掉，点启用控制", "已启用，等待指令", "正在进入预弯姿势", "步态运行中",
                 "已结束，保持当前姿势", "预弯保持", "机器人正由其他控制端占用"};
         String label = mode < modes.length ? modes[mode] : "未知状态";
+        if (originalActive && mode == 3) label = "原版步态运行中";
         if (moving || mode == 4) label += " · 保护 " + frame.cutoff + "°";
-        if (frame.notice == 1) label = "启动被拒绝，请核对 IMU 和机身是否直立";
+        if (frame.notice == 1 && adjustable) label = "启动被拒绝，请核对 IMU 和机身是否直立";
         if (frame.notice == 2) label = "已触发倾角保护，PWM 已撤掉";
         if (frame.notice == 3) label = "IMU 或心跳保护触发，PWM 已撤掉";
         posture.setText(label);

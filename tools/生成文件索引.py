@@ -85,12 +85,45 @@ def python_info(path):
 
 def describe(path,rel):
  name=path.name;ext=path.suffix.lower();parts=rel.parts
+ if parts[:3]==('hardware','R10','RevD'):
+  board_files={
+   'BOM.csv':('Rev D 元件清单', '核对器件型号、数量和封装。'),
+   'Board.png':('Rev D 双层布线预览', '检查布局与五组舵机插头方向。'),
+   'Control.png':('ESP32 控制原理图预览', '对照 P1 查看 IMU 与舵机接口。'),
+   'Drill_NPTH_Through.DRL':('非金属化安装孔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Drill_PTH_Through.DRL':('金属化通孔和槽孔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Drill_PTH_Through_Via.DRL':('金属化过孔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'FlyingProbeTesting.json':('飞针测试焊盘与网络', '核对焊盘分组和网表。'),
+   'Gerber_BoardOutlineLayer.GKO':('板框复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_BottomLayer.GBL':('底层铜箔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_BottomSilkscreenLayer.GBO':('底层丝印复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_BottomSolderMaskLayer.GBS':('底层阻焊复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_DocumentLayer.GDL':('文档层复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_DrillDrawingLayer.GDD':('钻孔图复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopLayer.GTL':('顶层铜箔复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopPasteMaskLayer.GTP':('顶层钢网复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopSilkscreenLayer.GTO':('顶层丝印复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'Gerber_TopSolderMaskLayer.GTS':('顶层阻焊复核数据', '用 CAM 查看器与板框和其他层叠加检查。'),
+   'P1.esch2':('控制原理图源文件', '在工程中检查 ESP32、舵机和 IMU 接线。'),
+   'P2.esch2':('电源原理图源文件', '在工程中检查 DC 输入和两路稳压。'),
+   'PCB1.epcb2':('Rev D PCB 设计源文件', '在工程中查看封装、走线及覆铜。'),
+   'PCB下单必读.txt':('嘉立创下单文档入口', '查阅厂商文件说明。'),
+   'Panel1.epan2':('拼板文档', '由嘉立创工程加载，当前按单板复核。'),
+   'Power.png':('3S 输入和降压原理图预览', '对照 P2 核对电源网络。'),
+   'R10 Compact RevD.eprj3':('嘉立创专业版工程入口', '保留同目录全部子文件夹，用专业版打开。'),
+   'R10_RevD.net':('Rev D Protel2 网表', '与 PCB 和飞针测试网络对照。'),
+   'R10_RevD_Fit.pdf':('安装孔及插座实尺寸校样', '按 100% 打印并核对 50 mm 标尺。'),
+   'README.md':('Rev D 原理、安装与上电检查', '先核对模块几何、电源及保护条件。'),
+   'Schematic1.ecfg':('原理图配置', '与两张图页一起保留。'),
+   'eprj3-intro.md':('嘉立创文件夹工程格式说明', '修改原生文件前阅读。'),
+  }
+  if name in board_files:return board_files[name]
  if parts[:3]==('firmware','rl_gait_inference','android'):
   android_files={
    'README.md':('手机端供电、安装、配对和构建说明','首次手机联调前阅读。'),
    'AndroidManifest.xml':('安卓应用入口、版本和附近设备权限声明','由 build.ps1 打包。'),
    'build.ps1':('编译、打包及验证 R10 本地调试 APK','按照安卓 README 传入 JDK、SDK 和输出目录。'),
-   'MainActivity.java':('机器人控制按钮、倾角设置和姿态视图','随手机应用编译，连接后点击启用控制。'),
+   'MainActivity.java':('机器人控制按钮、原版步态方向滑块、倾角设置和姿态视图','随手机应用编译，蓝牙连接后启用控制并选择原版或 RL 步态。'),
    'BipedLink.java':('BLE 扫描、配对、GATT 指令、心跳与遥测解码','由 MainActivity 调用，离开控制页时结束连接。'),
   }
   if name in android_files:return android_files[name]
@@ -121,6 +154,7 @@ def describe(path,rel):
   rl_fw={
    'platformio.ini':('独立 ESP32 强化学习步态推理工程 PlatformIO 配置（esp32dev）','在 VS Code PlatformIO 中单独打开 `firmware/rl_gait_inference/` 构建；不覆盖原遥控固件。'),
    'robot_calibration.h':('ESP32 RL 固件的 5 路舵机引脚/中位/极性/限幅、BNO08x 安装矩阵与双安全锁配置','实测台架后填入真实参数；未核验前保持 `CALIBRATION_VERIFIED=0` 与 `ALLOW_GROUND_WALK=0`。'),
+   'original_gait.h':('改自 XRobots Robot003 的交替步态状态机与 R10 足端逆运动学','由 ESP32 固件的原版步态模式调用，将足端轨迹转换为五路物理 PWM 目标。'),
    'policy_weights.h':('由 export_esp32_policy.py 自动导出的 19→128→128→5 float32 策略权重与启动自检向量','由 `mlp_policy.h` 包含；请勿手改，重训后重新运行导出脚本覆盖。'),
    'mlp_policy.h':('零动态分配纯 C++17 MLP 推理与 NaN/自检守卫','由 `src/main.cpp` 包含，执行 50 Hz 确定性策略前向计算。'),
    'main.cpp':('ESP32 50 Hz RL 步态推理与串口台架调试固件（含 STOP/OFF/IMU/BENCH/HANG/WALK 状态机与硬安全壳）','烧录后打开 115200 串口，按 `README.md` 标定清单依次做单路测试、IMU 核查与悬空闭环测试。'),
