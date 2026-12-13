@@ -11,6 +11,8 @@
 *.png binary
 *.jpg binary
 *.jpeg binary
+docs/R10/*.pdf binary
+docs/R10/*.docx binary
 
 # Preserve exported board files byte for byte across platforms.
 hardware/R10/RevD/** -text

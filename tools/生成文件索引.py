@@ -52,6 +52,9 @@ def python_info(path):
  'restore_checkpoint':('从展开文件恢复模型检查点','按 README 的检查点恢复步骤使用。'),
  '恢复模型检查点':('从展开文件恢复本地 SB3 检查点','运行 `python tools/恢复模型检查点.py --help` 查看参数；不启动训练。'),
  '生成文件索引':('按仓库实际文件生成本清单','在仓库根目录运行 `python tools/生成文件索引.py`。'),
+ 'r10_rua_sim':('使用既有 R10 策略执行仿真指令','运行脚本，用逐行 JSON 读取状态、执行短时步态或保存快照。'),
+ 'r10_rua_chat':('用本机 ChatGPT 登录的 Codex CLI 选择仿真或架空测试动作','输入自然语言目标在 MuJoCo 中验证，用 --ble-status 读取实物状态，或用 --ble-walk --suspended 做一次架空测试。'),
+ 'r10_rua':('使用 R10 面板协议执行有时限的架空动作','通过 pyserial 枚举或连接已确认的 ESP32 端口，移动前确认支架和脚部净空。'),
  'r10_rua_ble':('通过电脑 BLE 读取 R10 姿态，或进行有时限的架空步态对照','安装 bleak 并完成 Windows 配对后运行 status；架空试验使用 walk --lift-trial --suspended --seconds 2.8。'),
  'build_foot_r10_variant':('从 SolidWorks R10 足底导出生成两侧网格和 MuJoCo 模型','安装 NumPy 和 trimesh 后，在仓库根目录运行 `python simulation/build_foot_r10_variant.py`。'),
  'export_esp32_policy':('将解包版 SB3 PPO 策略导出为 ESP32 C++ 权重头文件并做浮点/IMU 数学对齐校验','在仓库根目录运行 `python simulation/gait_rl_v8/export_esp32_policy.py --checkpoint-dir <检查点目录>`；不启动训练或烧录。'),
@@ -85,6 +88,15 @@ def python_info(path):
 
 def describe(path,rel):
  name=path.name;ext=path.suffix.lower();parts=rel.parts
+ if parts[:2]==('docs','R10'):
+  r10_docs={
+   'R10双足机器人技术文档.docx':('R10 原型技术文档源稿', '用 Word 编辑。原型使用外置电源模块。'),
+   'R10双足机器人技术文档.pdf':('R10 原型设计、仿真和架空试验记录', '查阅原型阶段的结构与测试结果。'),
+   'R10双足机器人_嵌入式赛答辩卡.pdf':('嵌入式控制架构与答辩要点', '对照代码复习实时控制、传感器与供电设计。'),
+   'R10_仿真初始站姿.png':('R10 初始站姿轴心图', '对照仿真中左右腿初始位置。'),
+   'R10_RUA_MuJoCo.png':('R10 RUA 仿真快照', '查看机器人模型外观，步态表现另查回放数据。'),
+  }
+  if name in r10_docs:return r10_docs[name]
  if parts[:3]==('hardware','R10','RevD'):
   board_files={
    'BOM.csv':('Rev D 元件清单', '核对器件型号、数量和封装。'),

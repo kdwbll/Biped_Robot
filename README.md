@@ -2,6 +2,18 @@
 
 [R10 紧凑电控板 Rev D](hardware/R10/RevD/) 集成 3S 电池输入、降压和五组三针舵机接口。用嘉立创 EDA 专业版打开完整工程目录中的 `.eprj3`，按原尺寸打印[试装图](hardware/R10/RevD/R10_RevD_Fit.pdf)。裸板约 50 × 80 mm，ESP32 天线端伸出板边。已完成 PCB 设计检查，实物配合和五路带载能力待验证。
 
+## R10 当前实机版本
+
+| 入口 | 用途 |
+| --- | --- |
+| [ESP32 固件](firmware/rl_gait_inference/) | 用 PlatformIO 打开该目录，选择 `esp32dev`。在仓库根目录运行 `pio run -d firmware/rl_gait_inference -e esp32dev` 只编译，不烧录。 |
+| [安卓 1.1](firmware/rl_gait_inference/android/) · [USB 面板](firmware/rl_gait_inference/panel/) | 手机用 BLE，电脑面板用 Web Serial。操作前只保留一个控制端。 |
+| [Rev D 电控板](hardware/R10/RevD/) · [R10 装配](cad/foot_r10/) | 嘉立创工程、BOM、试装图、Gerber 以及 SolidWorks 装配。 |
+| [MuJoCo 与策略](simulation/gait_rl_v8/) · [RUA 工具](tools/) | 复现 R10 仿真或读取台架遥测。下文有离线仿真示例。 |
+| [技术文档](docs/R10/R10双足机器人技术文档.pdf) · [可编辑稿](docs/R10/R10双足机器人技术文档.docx) · [嵌入式赛答辩卡](docs/R10/R10双足机器人_嵌入式赛答辩卡.pdf) | 技术文档记录外置电源原型。后续集成板以 Rev D 工程为准。 |
+
+本次整合沿用固件源码 `0fa7ad1`、安卓界面修订 `0352d0c` 和电控板 `7f1c957`。2026-12-13 复编时，主控和 BLE 两个目标文件与 12 月 9 日留存构建一致，安卓代码、清单及资源也与留存 APK 一致。未读回设备闪存。程序占默认应用分区约 95.8%，新增功能时注意余量。签名密钥和设备配对码仅保存在本地或设备端。
+
 安卓手机可经 ESP32 的 BLE 操作 R10 架空步态、调整倾角保护、查看姿态并撤销 PWM。[安装、配对和构建说明](firmware/rl_gait_inference/android/README.md)
 
 安卓 App 1.1 可选择适配 R10 舵机的 XRobots 原版步态，并用两条滑块调节前后步幅和转向。[原版步态映射和架空测试](firmware/rl_gait_inference/README.md#xrobots-原版步态)
@@ -15,6 +27,48 @@ R10 台架支持五路手动脉宽和 BNO08x 实时姿态显示。已核对五�
 **项目仍在核验阶段：没有经过实物标定，也没有验证可靠行走。** 本仓库中的站立结果、模型权重、材料和齿轮参数是实验或假设，不能直接作为实物控制参数。当前不自动启动训练。
 
 R10 实机联调前，电控和算法组可填写 [实机标定与训练交接](firmware/rl_gait_inference/R10_实机标定与训练交接.md)。接线候选源自原作者代码，舵机中位、方向和限位、IMU 轴向、带电池整机重量与脚底材质均待实测回传。固件操作见 [ESP32 RL 推理工程说明](firmware/rl_gait_inference/README.md)。
+
+## Codex RUA 仿真与台架联调
+
+`tools/r10_rua_sim.py` 通过标准输入接收逐行 JSON 指令。Codex 可先用 `status` 查询姿态，再用 `walk` 运行一段步态，根据位移、倾角和抬脚数据决定下一步。脚本使用 R10 足底和已保存的 PPO 权重。每条动作结束后暂停仿真，`stop` 返回当前状态。
+
+从仓库根目录使用已安装仿真依赖的 Python 环境运行：
+
+```powershell
+'{"action":"status"}','{"action":"walk","seconds":2}','{"action":"stop"}' | python -u tools/r10_rua_sim.py
+```
+
+`walk` 单次允许 0.2–3 秒仿真时间。可发送 `reset` 或 `snapshot`，后者接收绝对 PNG 路径作为 `path`。
+
+`tools/r10_rua.py` 用于 USB 实物联调，使用 pyserial 和现有板端协议。用 `ports` 枚举端口，用 `status --port COM5` 查询状态（将 COM5 换成实测端口）。架空确认后，`stance` 或 `step` 需带 `--suspended`，动作结束撤销 PWM。`stop` 请求撤销输出。本轮验证使用 MuJoCo。
+
+电脑也可通过 BLE 读取实物状态。Windows 首次配对使用 ESP32 的六位码，可在板端 USB 串口发送 `ble-pin` 查看。电脑与安卓 App 轮流连接。安装 Python 依赖 `bleak` 后，从仓库根目录运行 `python tools/r10_rua_ble.py scan` 和 `python tools/r10_rua_ble.py status`。状态包括舵机 PWM 输出掩码、三轴角速度和机身姿态。
+
+### 让本机 Codex 在运行时选择动作
+
+`tools/r10_rua_chat.py` 使用本机已通过 ChatGPT 登录的 Codex CLI。先用 `codex login status` 确认登录方式。个人电脑联调复用已有会话，需要联网并计入 Codex 用量。
+
+在装有仿真依赖的 Python 环境中，从仓库根目录运行：
+
+```powershell
+python -u tools/r10_rua_chat.py "检查姿态，若初始倾角小于 5 度，向前走 2 秒后停止。"
+```
+
+Codex 根据当前状态返回动作及时间，本地程序验证后推进 MuJoCo。运行中会输出每次决策、实际位移、姿态和终止状态。
+
+完成 Windows 蓝牙配对并安装 `bleak` 后，也能让 Codex 读取和解释实物状态：
+
+```powershell
+python -u tools/r10_rua_chat.py --ble-status "报告实物倾角和舵机输出"
+```
+
+带 `--ble-status` 时读取 BLE 遥测。实物固定在支架上、双脚离地且手机 App 已断开后，可以用以下命令进行一次架空步态测试：
+
+```powershell
+python -u tools/r10_rua_chat.py --ble-walk --suspended "如果实物待机且姿态正常，执行一次 1 秒架空步态，然后停止输出。"
+```
+
+电脑读取实物姿态并让 Codex 选择动作。执行前再次检查五路 PWM 处于关闭状态、IMU 数据有效且初始倾角不超过 10°。ESP32 先让舵机进入预弯姿势，再运行步态。板端倾角阈值为 15°，测试允许 0.2–1.0 秒步态时间。结束后撤销 PWM，并通过 BLE 核对输出掩码。日志记录机身遥测和控制状态，地面位移和关节角需另行测量。
 
 ## 目录与文件说明
 
